@@ -1,0 +1,189 @@
+input_file <- "analysis_data.xlsx"
+feature_file <- "features.xlsx"
+output_dir <- "chord_results"
+p_cutoff <- 0.05
+
+
+dir.create(output_dir, recursive = TRUE, showWarnings = FALSE)
+
+data <- openxlsx::read.xlsx(input_file, sheet = "Combined_data", check.names = FALSE)
+features <- openxlsx::read.xlsx(feature_file, sheet = 1, check.names = FALSE)
+names(data) <- trimws(names(data))
+
+features <- features |>
+  dplyr::mutate(
+    variable = trimws(as.character(variable)),
+    type = tolower(trimws(as.character(type))),
+    label = dplyr::coalesce(dplyr::na_if(trimws(as.character(label)), ""), variable),
+    category = dplyr::coalesce(dplyr::na_if(trimws(as.character(category)), ""), type),
+    matched = variable %in% names(data)
+  ) |>
+  dplyr::filter(!is.na(variable), nzchar(variable)) |>
+  dplyr::distinct(type, variable, .keep_all = TRUE) |>
+  dplyr::mutate(key = paste(type, variable, sep = ":"))
+
+active <- dplyr::filter(features, matched)
+values <- lapply(data[unique(active$variable)], function(x) as.numeric(as.character(x)))
+
+palette <- c(
+  gut = "#00A087",
+  metabolite = "#E64B35",
+  "Imaging Examination" = "#8A70C9",
+  "Physical Examination" = "#4DBBD5",
+  "Body Composition" = "#F2C94C",
+  "Liver Function" = "#F39B7F",
+  "Glucose Index" = "#5470C6",
+  "Lipid Index" = "#E58BB8",
+  "Blood Pressure" = "#A56A43"
+)
+
+spearman_pair <- function(from, to) {
+  x <- values[[from]]
+  y <- values[[to]]
+  keep <- is.finite(x) & is.finite(y)
+  n <- sum(keep)
+  x <- x[keep]
+  y <- y[keep]
+  out <- c(N = n, Spearman_r = NA_real_, P_value = NA_real_)
+
+  valid <- n >= 3L && length(unique(x)) > 1L && length(unique(y)) > 1L
+  for (test_index in seq_len(as.integer(valid))) {
+    fit <- stats::cor.test(x, y, method = "spearman", exact = FALSE)
+    out[c("Spearman_r", "P_value")] <- c(unname(fit$estimate), fit$p.value)
+  }
+  out
+}
+
+analyse_pairs <- function(from_type, to_type) {
+  from <- dplyr::filter(active, type == from_type)
+  to <- dplyr::filter(active, type == to_type)
+  pairs <- expand.grid(
+    i = seq_len(nrow(from)), j = seq_len(nrow(to)), KEEP.OUT.ATTRS = FALSE
+  )
+  stats <- t(vapply(seq_len(nrow(pairs)), function(k) {
+    spearman_pair(from$variable[pairs$i[k]], to$variable[pairs$j[k]])
+  }, c(N = 0, Spearman_r = 0, P_value = 0)))
+
+  dplyr::tibble(
+    From_key = from$key[pairs$i],
+    To_key = to$key[pairs$j],
+    From_variable = from$variable[pairs$i],
+    To_variable = to$variable[pairs$j],
+    From = from$label[pairs$i],
+    To = to$label[pairs$j],
+    N = as.integer(stats[, 1]),
+    Spearman_r = stats[, 2],
+    P_value = stats[, 3],
+    FDR = stats::p.adjust(P_value, method = "BH"),
+    Abs_r = abs(Spearman_r),
+    Plot_selected = !is.na(P_value) & P_value < p_cutoff
+  )
+}
+
+draw_chord <- function(links) {
+  graphics::par(mar = rep(0, 4), family = "sans", xpd = NA)
+  for (empty in seq_len(as.integer(nrow(links) == 0L))) {
+    graphics::plot.new()
+    graphics::text(0.5, 0.5, "No pairs met the plotting thresholds.")
+  }
+
+  for (nonempty in seq_len(as.integer(nrow(links) > 0L))) {
+    nodes <- dplyr::filter(active, key %in% c(links$From_key, links$To_key)) |>
+      dplyr::mutate(group = dplyr::if_else(type == "clinical", category, type)) |>
+      dplyr::arrange(
+        match(type, c("gut", "metabolite", "clinical")),
+        match(group, unique(group))
+      )
+    groups <- unique(nodes$group)
+    group_colors <- stats::setNames(
+      dplyr::coalesce(
+        unname(palette[groups]),
+        grDevices::hcl.colors(length(groups), "Dark 3")
+      ),
+      groups
+    )
+    node_colors <- stats::setNames(unname(group_colors[nodes$group]), nodes$key)
+    gaps <- rep(0.9, nrow(nodes))
+    gaps[which(head(nodes$group, -1L) != tail(nodes$group, -1L))] <- 3.8
+    gaps[which(head(nodes$type, -1L) != tail(nodes$type, -1L))] <- 9
+    gaps[nrow(nodes)] <- 9
+    gaps <- gaps * min(1, 90 / sum(gaps))
+    opacity <- 0.25 + 0.55 * links$Abs_r
+    ribbons <- scales::alpha(unname(node_colors[links$From_key]), opacity)
+    edges <- data.frame(from = links$From_key, to = links$To_key, value = links$Abs_r)
+
+    circlize::circos.clear()
+    on.exit(circlize::circos.clear(), add = TRUE)
+    circlize::circos.par(
+      start.degree = 92, gap.after = gaps,
+      cell.padding = c(0, 0, 0, 0), track.margin = c(0.004, 0.004),
+      points.overflow.warning = FALSE,
+      canvas.xlim = c(-1.60, 1.60), canvas.ylim = c(-1.46, 1.46)
+    )
+    circlize::chordDiagram(
+      edges, order = nodes$key, grid.col = node_colors, col = ribbons,
+      transparency = 0, link.border = NA, link.sort = TRUE,
+      link.largest.ontop = TRUE, annotationTrack = "grid",
+      annotationTrackHeight = 0.04, preAllocateTracks = list(track.height = 0.15)
+    )
+    circlize::circos.trackPlotRegion(
+      track.index = 1, bg.border = NA,
+      panel.fun = function(x, y) {
+        key <- circlize::get.cell.meta.data("sector.index")
+        i <- match(key, nodes$key)
+        circlize::circos.text(
+          circlize::get.cell.meta.data("xcenter"), 0.1, nodes$label[i],
+          facing = "clockwise", niceFacing = TRUE, adj = c(0, 0.5),
+          font = 1 + 2 * as.integer(nodes$type[i] == "gut"),
+          cex = min(1, 4.5 / sqrt(nrow(nodes)))
+        )
+      }
+    )
+    graphics::legend(
+      -1.57, 1.43, legend = groups, fill = unname(group_colors),
+      border = NA, bty = "n", title = "Category", cex = 0.88
+    )
+  }
+}
+
+save_chord <- function(links, stem, format) {
+  path <- file.path(output_dir, paste0(stem, ".", format))
+  devices <- list(
+    pdf = function() grDevices::pdf(path, width = 15.5, height = 14.2, useDingbats = FALSE),
+    png = function() grDevices::png(path, width = 15.5, height = 14.2, units = "in", res = 400)
+  )
+  devices[[format]]()
+  on.exit(grDevices::dev.off(), add = TRUE)
+  draw_chord(links)
+}
+
+comparisons <- list(
+  Gut_Clinical = c("gut", "clinical"),
+  Metabolite_Clinical = c("metabolite", "clinical"),
+  Gut_Metabolite = c("gut", "metabolite")
+)
+
+results <- lapply(comparisons, function(types) analyse_pairs(types[1], types[2]))
+links <- lapply(results, function(x) dplyr::filter(x, Plot_selected))
+
+for (name in names(links)) {
+  for (format in c("pdf", "png")) {
+    save_chord(links[[name]], paste0("Chord_", name), format)
+  }
+}
+
+summary <- data.frame(
+  Comparison = names(results),
+  Pairs = vapply(results, nrow, integer(1)),
+  Tested = vapply(results, function(x) sum(is.finite(x$P_value)), integer(1)),
+  Plotted = vapply(links, nrow, integer(1)),
+  row.names = NULL
+)
+
+openxlsx::write.xlsx(
+  c(list(Summary = summary, Feature_map = features),
+    stats::setNames(results, paste0(names(results), "_all")),
+    stats::setNames(links, paste0(names(links), "_links"))),
+  file.path(output_dir, "Spearman_chord_results.xlsx"),
+  overwrite = TRUE
+)
