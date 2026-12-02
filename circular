@@ -1,0 +1,413 @@
+library(readxl)
+library(dplyr)
+library(ggplot2)
+library(ggnewscale)
+library(stringr)
+library(grid)
+
+input_file <- "metabolite_effects.xlsx"
+output_pdf <- "circular_effect_heatmap.pdf"
+
+
+df <- readxl::read_excel(
+  input_file,
+  sheet = 1
+)
+
+colnames(df)[1:7] <- c(
+  "Metabolite",
+  "Category",
+  "Beta",
+  "CI_Str",
+  "P_Val",
+  "FC_1vs0",
+  "FC_2vs0"
+)
+
+ci_clean <- stringr::str_remove_all(
+  as.character(df$CI_Str),
+  "[\\(\\)]"
+)
+
+ci_split <- stringr::str_split_fixed(
+  ci_clean,
+  "\\s*,\\s*",
+  2
+)
+
+df$CI_Lower <- suppressWarnings(
+  as.numeric(ci_split[, 1])
+)
+
+df$CI_Upper <- suppressWarnings(
+  as.numeric(ci_split[, 2])
+)
+
+df <- df %>%
+  dplyr::mutate(
+    Metabolite = trimws(as.character(Metabolite)),
+    Category = trimws(as.character(Category)),
+    Beta = suppressWarnings(as.numeric(Beta)),
+    P_Val = suppressWarnings(as.numeric(P_Val)),
+    FC_1vs0 = suppressWarnings(as.numeric(FC_1vs0)),
+    FC_2vs0 = suppressWarnings(as.numeric(FC_2vs0))
+  ) %>%
+  dplyr::filter(
+    !is.na(Metabolite),
+    Metabolite != "",
+    !is.na(Category),
+    Category != "",
+    is.finite(Beta),
+    is.finite(CI_Lower),
+    is.finite(CI_Upper),
+    dplyr::between(P_Val, 0, 1),
+    is.finite(FC_1vs0),
+    is.finite(FC_2vs0)
+  ) %>%
+  dplyr::mutate(
+    P_Val = pmax(P_Val, 1e-300),
+    NegLogP = -log10(P_Val)
+  )
+
+category_order <- c(
+  "Bile Acids",
+  "Energy Metabolism Intermediates",
+  "Amino Acids and Derivatives",
+  "Other Metabolites"
+)
+
+df <- df %>%
+  dplyr::mutate(
+    Category = dplyr::case_when(
+      stringr::str_detect(
+        Category,
+        stringr::regex("bile", ignore_case = TRUE)
+      ) ~ "Bile Acids",
+
+      stringr::str_detect(
+        Category,
+        stringr::regex("energy", ignore_case = TRUE)
+      ) ~ "Energy Metabolism Intermediates",
+
+      stringr::str_detect(
+        Category,
+        stringr::regex("amino", ignore_case = TRUE)
+      ) ~ "Amino Acids and Derivatives",
+
+      TRUE ~ "Other Metabolites"
+    ),
+
+    Category = factor(
+      Category,
+      levels = category_order
+    )
+  ) %>%
+  dplyr::arrange(
+    Category,
+    dplyr::desc(Beta),
+    Metabolite
+  )
+
+df$id <- seq_len(nrow(df))
+df$Sector <- factor(df$id, levels = df$id)
+
+df$stars <- dplyr::case_when(
+  df$P_Val < 0.001 ~ "***",
+  df$P_Val < 0.01 ~ "**",
+  df$P_Val < 0.05 ~ "*",
+  TRUE ~ ""
+)
+
+n_bars <- nrow(df)
+
+angle_raw <- 90 -
+  360 * (as.numeric(df$id) - 0.5) / n_bars
+
+df$angle <- angle_raw
+
+df$hjust <- ifelse(
+  df$angle < -90,
+  1,
+  0
+)
+
+df$angle <- ifelse(
+  df$angle < -90,
+  df$angle + 180,
+  df$angle
+)
+
+df$star_angle <- angle_raw - 90
+
+df$star_angle <- ifelse(
+  df$star_angle < -90,
+  df$star_angle + 180,
+  df$star_angle
+)
+
+max_beta <- max(
+  c(df$CI_Upper, df$Beta, 0),
+  na.rm = TRUE
+)
+
+min_beta <- min(
+  c(df$CI_Lower, df$Beta, 0),
+  na.rm = TRUE
+)
+
+bar_range <- max_beta - min_beta
+bar_range[bar_range == 0] <- 1
+
+ring_width <- bar_range * 0.135
+
+ring_gap <- bar_range * 0.018
+
+start_rings <- max_beta + bar_range * 0.075
+
+y_ring1_mid <-
+  start_rings + ring_width / 2
+
+y_ring2_mid <-
+  start_rings + ring_width + ring_gap + ring_width / 2
+
+y_ring3_mid <-
+  start_rings + 2 * (ring_width + ring_gap) + ring_width / 2
+
+label_y <-
+  y_ring3_mid + ring_width / 2 + bar_range * 0.045
+
+outer_limit <-
+  label_y + bar_range * 0.25
+
+inner_limit <-
+  min_beta - bar_range * 0.42
+
+category_colors <- c(
+  "Bile Acids" = "#4DBBD5FF",
+  "Energy Metabolism Intermediates" = "#00A087FF",
+  "Amino Acids and Derivatives" = "#E64B35FF",
+  "Other Metabolites" = "#3C5488FF"
+)
+
+p_value_colors <- c(
+  "#F39B7FFF",
+  "#E64B35FF",
+  "#B9241A"
+)
+
+month1_colors <- c(
+  "#DFA7BE",
+  "#C97C9B",
+  "#A94E77"
+)
+
+month2_colors <- c(
+
+  "#9AB5E1", 
+  "#6B91CC",
+  "#416DB0"
+)
+
+sector_width <- 0.95
+
+label_size <- 3.25
+
+errorbar_width <- 0.22
+
+ring_guide <- guide_colorbar(
+  title.position = "top",
+  title.hjust = 0,
+  barwidth = grid::unit(0.34, "cm"),
+  barheight = grid::unit(1.45, "cm"),
+  ticks.colour = "#5F6872",
+  frame.colour = "#D8DDE2"
+)
+
+p <- ggplot(df) +
+
+  geom_col(
+    aes(
+      x = Sector,
+      y = Beta,
+      fill = Category
+    ),
+    width = sector_width,
+    color = "white",
+    linewidth = 0.12
+  ) +
+
+  scale_fill_manual(
+    values = category_colors,
+    breaks = category_order,
+    drop = FALSE,
+    name = "Metabolite category",
+    guide = guide_legend(
+      title.position = "top",
+      ncol = 1,
+      keywidth = grid::unit(0.32, "cm"),
+      keyheight = grid::unit(0.32, "cm")
+    )
+  ) +
+
+  geom_errorbar(
+    aes(
+      x = Sector,
+      ymin = CI_Lower,
+      ymax = CI_Upper
+    ),
+    width = errorbar_width,
+    linewidth = 0.35,
+    color = "#20262E"
+  ) +
+
+  geom_hline(
+    yintercept = 0,
+    linetype = "dashed",
+    color = "#7A828A",
+    linewidth = 0.30
+  ) +
+
+  ggnewscale::new_scale_fill() +
+
+  geom_tile(
+    aes(
+      x = Sector,
+      y = y_ring1_mid,
+      fill = NegLogP
+    ),
+    width = sector_width,
+    height = ring_width,
+    color = "white",
+    linewidth = 0.10
+  ) +
+
+  scale_fill_gradientn(
+    colours = p_value_colors,
+    name = expression(-log[10](italic(P))),
+    guide = ring_guide
+  ) +
+
+  geom_text(
+    aes(
+      x = Sector,
+      y = y_ring1_mid,
+      label = stars,
+      angle = star_angle
+    ),
+    size = 2.8,
+    color = "#20262E",
+    fontface = "bold",
+    vjust = 0.5
+  ) +
+
+  ggnewscale::new_scale_fill() +
+
+  geom_tile(
+    aes(
+      x = Sector,
+      y = y_ring2_mid,
+      fill = FC_1vs0
+    ),
+    width = sector_width,
+    height = ring_width,
+    color = "white",
+    linewidth = 0.10
+  ) +
+
+  scale_fill_gradientn(
+    colours = month1_colors,
+    name = "Fold change (1 month)",
+    guide = ring_guide
+  ) +
+
+  ggnewscale::new_scale_fill() +
+
+  geom_tile(
+    aes(
+      x = Sector,
+      y = y_ring3_mid,
+      fill = FC_2vs0
+    ),
+    width = sector_width,
+    height = ring_width,
+    color = "white",
+    linewidth = 0.10
+  ) +
+
+  scale_fill_gradientn(
+    colours = month2_colors,
+    name = "Fold change (2 months)",
+    guide = ring_guide
+  ) +
+
+  geom_text(
+    aes(
+      x = Sector,
+      y = label_y,
+      label = Metabolite,
+      angle = angle,
+      hjust = hjust
+    ),
+    size = label_size,
+    color = "#20262E",
+    family = "sans",
+    lineheight = 0.95
+  ) +
+
+  scale_y_continuous(
+    limits = c(
+      inner_limit,
+      outer_limit
+    ),
+    expand = c(0, 0)
+  ) +
+
+  coord_polar(
+    theta = "x",
+    start = 0,
+    clip = "off"
+  ) +
+
+  theme_void(
+    base_family = "sans",
+    base_size = 11
+  ) +
+
+  theme(
+    legend.position = "right",
+    legend.box = "vertical",
+    legend.box.just = "left",
+    legend.box.spacing = grid::unit(0.08, "cm"),
+    legend.spacing.y = grid::unit(0.08, "cm"),
+    legend.margin = margin(0, 0, 0, 2),
+    legend.title = element_text(
+      size = 9.5,
+      face = "bold",
+      color = "#20262E",
+      family = "sans"
+    ),
+    legend.text = element_text(
+      size = 8.2,
+      color = "#36414B",
+      family = "sans"
+    ),
+    plot.margin = margin(
+      t = 6,
+      r = 8,
+      b = 6,
+      l = 8,
+      unit = "pt"
+    )
+  )
+
+print(p)
+
+ggsave(
+  filename = output_pdf,
+  plot = p,
+  width = 11.8,
+  height = 9.9,
+  units = "in",
+  device = list(grDevices::pdf, grDevices::cairo_pdf)[[1L + capabilities("cairo")]],
+  bg = "white"
+)
