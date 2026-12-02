@@ -1,0 +1,3426 @@
+positive_limit <- function(x) {
+  x <- abs(x[is.finite(x) & x != 0])
+  max(c(x, (1)[length(x) == 0L]))
+}
+
+input_file <- "metabolite_abundance.xlsx"
+input_sheet <- 1L
+annotation_file <- "metabolite_annotations.xlsx"
+output_dir <- "metabolite_time_lmm_results"
+
+missing_cutoff <- 0.20
+
+fc_cutoff <- 1.2
+vip_cutoff <- 1
+p_cutoff <- 0.05
+
+annotation <- readxl::read_excel(annotation_file, sheet = 1L)
+annotation <- annotation |>
+  dplyr::mutate(Metabolite = trimws(as.character(Metabolite))) |>
+  dplyr::filter(!is.na(Metabolite), nzchar(Metabolite)) |>
+  dplyr::distinct(Metabolite, .keep_all = TRUE)
+selected_metabolites <- annotation$Metabolite
+
+dir.create(output_dir, recursive = TRUE, showWarnings = FALSE)
+
+suppressPackageStartupMessages({
+  library(readxl)
+  library(dplyr)
+  library(tidyr)
+  library(ggplot2)
+  library(ggrepel)
+  library(lme4)
+  library(lmerTest)
+  library(openxlsx)
+  library(pheatmap)
+  library(patchwork)
+  library(ropls)
+})
+
+data_raw <- readxl::read_excel(
+  path = input_file,
+  sheet = input_sheet
+)
+
+names(data_raw) <- trimws(names(data_raw))
+
+all_data <- data_raw %>%
+  dplyr::mutate(
+    SampleID = trimws(as.character(SampleID)),
+    group = trimws(as.character(group)),
+
+    SubjectID = sub("_[0857]$", "", SampleID),
+
+    Group = dplyr::case_when(
+      group %in% c("5", "7") ~ "NC",
+      group %in% c("0", "4") ~ "Semaglutide",
+      TRUE ~ NA_character_
+    ),
+
+    Time = dplyr::case_when(
+      group %in% c("0", "5") ~ "Baseline",
+      group %in% c("4", "7") ~ "Week8",
+      TRUE ~ NA_character_
+    ),
+
+    SubjectKey = paste(Group, SubjectID, sep = "_")
+  ) %>%
+  dplyr::filter(
+    group %in% c("0", "4", "5", "7"),
+    !is.na(Group),
+    !is.na(Time),
+    !is.na(SampleID),
+    SampleID != ""
+  ) %>%
+  dplyr::mutate(
+    Group = factor(
+      Group,
+      levels = c("NC", "Semaglutide")
+    ),
+    Time = factor(
+      Time,
+      levels = c("Baseline", "Week8")
+    ),
+    GroupTime = factor(
+      paste(Group, Time, sep = "_"),
+      levels = c(
+        "NC_Baseline",
+        "NC_Week8",
+        "Semaglutide_Baseline",
+        "Semaglutide_Week8"
+      )
+    )
+  ) %>%
+  dplyr::arrange(Group, SubjectKey, Time)
+
+duplicate_check <- all_data %>%
+  dplyr::count(SubjectKey, Time) %>%
+  dplyr::filter(n > 1)
+
+print(duplicate_check)
+
+print(table(all_data$Group, all_data$Time))
+
+paired_summary <- all_data %>%
+  dplyr::distinct(Group, SubjectKey, Time) %>%
+  dplyr::count(Group, SubjectKey, name = "n_time") %>%
+  dplyr::group_by(Group) %>%
+  dplyr::summarise(
+    Subjects = dplyr::n(),
+    Complete_pairs = sum(n_time == 2),
+    Single_timepoint = sum(n_time == 1),
+    .groups = "drop"
+  )
+
+print(paired_summary)
+
+sample_columns <- c(
+  "SampleID", "group", "SubjectID", "SubjectKey",
+  "Group", "Time", "GroupTime"
+)
+
+metabolite_names <- setdiff(
+  names(all_data),
+  sample_columns
+)
+
+metabolite_raw <- all_data %>%
+  dplyr::select(dplyr::all_of(metabolite_names)) %>%
+  dplyr::mutate(
+    dplyr::across(
+      dplyr::everything(),
+      ~ suppressWarnings(as.numeric(.x))
+    )
+  ) %>%
+  as.matrix()
+
+rownames(metabolite_raw) <- all_data$SampleID
+
+numeric_columns <- colSums(!is.na(metabolite_raw)) > 0
+metabolite_raw <- metabolite_raw[, numeric_columns, drop = FALSE]
+
+group_time_levels <- levels(all_data$GroupTime)
+
+missing_matrix <- sapply(
+  group_time_levels,
+  function(current_group) {
+    current_rows <- all_data$GroupTime == current_group
+
+    colMeans(
+      is.na(metabolite_raw[current_rows, , drop = FALSE]) |
+        metabolite_raw[current_rows, , drop = FALSE] <= 0
+    )
+  }
+)
+
+colnames(missing_matrix) <- paste0(
+  "Missing_",
+  group_time_levels
+)
+
+keep_metabolites <- apply(
+  missing_matrix,
+  1,
+  function(x) all(x <= missing_cutoff)
+)
+
+missing_results <- data.frame(
+  Metabolite = rownames(missing_matrix),
+  missing_matrix,
+  Retained = keep_metabolites,
+  check.names = FALSE
+)
+
+metabolite_filtered <- metabolite_raw[
+  , keep_metabolites, drop = FALSE
+]
+
+impute_min_sqrt2 <- function(x) {
+  bad <- is.na(x) | !is.finite(x) | x <= 0
+  valid <- x[!bad]
+
+  fill_value <- min(c(valid, Inf)) / sqrt(2)
+  fill_value[!is.finite(fill_value)] <- NA_real_
+  x[bad] <- fill_value
+  x
+}
+
+metabolite_imputed <- apply(
+  metabolite_filtered,
+  2,
+  impute_min_sqrt2
+)
+
+metabolite_imputed <- as.matrix(metabolite_imputed)
+rownames(metabolite_imputed) <- all_data$SampleID
+
+valid_metabolites <- apply(
+  metabolite_imputed,
+  2,
+  function(x) all(is.finite(x)) && stats::sd(x) > 0
+)
+
+metabolite_imputed <- metabolite_imputed[
+  , valid_metabolites, drop = FALSE
+]
+
+metabolite_log2 <- log2(metabolite_imputed)
+
+metabolite_zscore <- scale(
+  metabolite_log2,
+  center = TRUE,
+  scale = TRUE
+)
+
+set.seed(123)
+
+plsda_model <- ropls::opls(
+  x = metabolite_zscore,
+  y = all_data$GroupTime,
+  predI = 2,
+  orthoI = 0,
+  permI = 0,
+  fig.pdfC = "none",
+  info.txtC = "none"
+)
+
+vip_values <- ropls::getVipVn(plsda_model)
+
+vip_results <- data.frame(
+  Metabolite = names(vip_values),
+  VIP = as.numeric(vip_values)
+) %>%
+  dplyr::arrange(dplyr::desc(VIP))
+
+get_contrast <- function(model, contrast_vector) {
+  result <- tryCatch(
+    lmerTest::contest1D(
+      model,
+      L = contrast_vector,
+      ddf = "Satterthwaite"
+    ),
+    error = function(e) NULL
+  )
+
+  result <- dplyr::bind_rows(result, data.frame(
+    Estimate = NA_real_, `Std. Error` = NA_real_, df = NA_real_,
+    `t value` = NA_real_, `Pr(>|t|)` = NA_real_, check.names = FALSE
+  ))
+
+  c(
+    Estimate = result$Estimate[1],
+    SE = result$`Std. Error`[1],
+    df = result$df[1],
+    t = result$`t value`[1],
+    P = result$`Pr(>|t|)`[1]
+  )
+}
+
+run_group_time_lmm <- function(metabolite_name) {
+
+  model_data <- data.frame(
+    SubjectKey = factor(all_data$SubjectKey),
+    Group = all_data$Group,
+    Time = all_data$Time,
+    Intensity = metabolite_log2[, metabolite_name]
+  )
+
+  model <- tryCatch(
+    suppressMessages(
+      lmerTest::lmer(
+        Intensity ~ Group * Time + (1 | SubjectKey),
+        data = model_data,
+        REML = FALSE
+      )
+    ),
+    error = function(e) NULL
+  )
+
+  coefficient_names <- tryCatch(names(lme4::fixef(model)), error = function(e) character())
+  required_coefficients <- c("GroupSemaglutide", "TimeWeek8", "GroupSemaglutide:TimeWeek8")
+  valid <- all(required_coefficients %in% coefficient_names)
+  fallback <- data.frame(
+    Metabolite = metabolite_name,
+    Beta_NC_change = NA_real_, SE_NC_change = NA_real_, P_NC_change = NA_real_,
+    Beta_SMG_change = NA_real_, SE_SMG_change = NA_real_, P_SMG_change = NA_real_,
+    Beta_baseline_group = NA_real_, P_baseline_group = NA_real_,
+    Beta_interaction = NA_real_, SE_interaction = NA_real_,
+    CI_lower_interaction = NA_real_, CI_upper_interaction = NA_real_,
+    P_interaction = NA_real_, Singular = NA, Model_status = "Not estimable"
+  )
+
+  for (fit_index in seq_len(as.integer(valid))) {
+  L_NC <- setNames(rep(0, length(coefficient_names)), coefficient_names)
+  L_NC["TimeWeek8"] <- 1
+
+  L_SMG <- setNames(rep(0, length(coefficient_names)), coefficient_names)
+  L_SMG["TimeWeek8"] <- 1
+  L_SMG["GroupSemaglutide:TimeWeek8"] <- 1
+
+  L_baseline <- setNames(rep(0, length(coefficient_names)), coefficient_names)
+  L_baseline["GroupSemaglutide"] <- 1
+
+  L_interaction <- setNames(rep(0, length(coefficient_names)), coefficient_names)
+  L_interaction["GroupSemaglutide:TimeWeek8"] <- 1
+
+  result_NC <- get_contrast(model, L_NC)
+  result_SMG <- get_contrast(model, L_SMG)
+  result_baseline <- get_contrast(model, L_baseline)
+  result_interaction <- get_contrast(model, L_interaction)
+
+  return(data.frame(
+    Metabolite = metabolite_name,
+
+    Beta_NC_change = result_NC["Estimate"],
+    SE_NC_change = result_NC["SE"],
+    P_NC_change = result_NC["P"],
+
+    Beta_SMG_change = result_SMG["Estimate"],
+    SE_SMG_change = result_SMG["SE"],
+    P_SMG_change = result_SMG["P"],
+
+    Beta_baseline_group = result_baseline["Estimate"],
+    P_baseline_group = result_baseline["P"],
+
+    Beta_interaction = result_interaction["Estimate"],
+    SE_interaction = result_interaction["SE"],
+    CI_lower_interaction = result_interaction["Estimate"] -
+      1.96 * result_interaction["SE"],
+    CI_upper_interaction = result_interaction["Estimate"] +
+      1.96 * result_interaction["SE"],
+    P_interaction = result_interaction["P"],
+
+    Singular = lme4::isSingular(model, tol = 1e-4),
+    Model_status = "Fitted"
+  ))
+  }
+  fallback
+}
+
+lmm_results <- lapply(
+  colnames(metabolite_log2),
+  run_group_time_lmm
+) %>%
+  dplyr::bind_rows()
+
+all_results <- lmm_results %>%
+  dplyr::left_join(vip_results, by = "Metabolite") %>%
+  dplyr::mutate(
+
+    FDR_interaction_all = stats::p.adjust(
+      P_interaction,
+      method = "BH"
+    ),
+
+    FC_NC_change = 2^Beta_NC_change,
+    FC_SMG_change = 2^Beta_SMG_change,
+    FC_interaction = 2^Beta_interaction,
+
+    Direction_NC = dplyr::case_when(
+      Beta_NC_change > 0 ~ "Increased",
+      Beta_NC_change < 0 ~ "Decreased",
+      TRUE ~ "No_change"
+    ),
+
+    Direction_SMG = dplyr::case_when(
+      Beta_SMG_change > 0 ~ "Increased",
+      Beta_SMG_change < 0 ~ "Decreased",
+      TRUE ~ "No_change"
+    ),
+
+    Same_direction = (
+      sign(Beta_NC_change) == sign(Beta_SMG_change) &
+        sign(Beta_NC_change) != 0
+    ),
+
+    Both_groups_same_change = (
+      Same_direction &
+        P_NC_change < p_cutoff &
+        P_SMG_change < p_cutoff
+    ),
+
+    Common_time_change = (
+      Both_groups_same_change &
+        P_interaction >= p_cutoff
+    ),
+
+    Interaction_significant = (
+      P_interaction < p_cutoff
+    ),
+
+    High_priority_interaction = (
+      P_interaction < p_cutoff &
+        abs(Beta_interaction) > log2(fc_cutoff) &
+        VIP > vip_cutoff
+    ),
+
+    Interaction_direction = dplyr::case_when(
+      Beta_interaction > 0 ~ "Greater_in_SMG_over_time",
+      Beta_interaction < 0 ~ "Greater_in_NC_over_time",
+      TRUE ~ "No_difference_in_change"
+    ),
+
+    Plot_group = dplyr::case_when(
+      High_priority_interaction & Beta_interaction > 0 ~
+        "Greater increase in SMG",
+      High_priority_interaction & Beta_interaction < 0 ~
+        "Greater increase in NC",
+      TRUE ~ "Not selected"
+    )
+  ) %>%
+  dplyr::arrange(P_interaction, dplyr::desc(abs(Beta_interaction)))
+
+common_change_results <- all_results %>%
+  dplyr::filter(Common_time_change) %>%
+  dplyr::arrange(
+    pmax(P_NC_change, P_SMG_change),
+    P_interaction
+  )
+
+interaction_results <- all_results %>%
+  dplyr::filter(Interaction_significant) %>%
+  dplyr::arrange(P_interaction)
+
+high_priority_results <- all_results %>%
+  dplyr::filter(High_priority_interaction) %>%
+  dplyr::arrange(P_interaction, dplyr::desc(abs(Beta_interaction)))
+
+interaction_volcano <- ggplot2::ggplot(
+  all_results,
+  ggplot2::aes(
+    x = Beta_interaction,
+    y = -log10(P_interaction),
+    color = Plot_group
+  )
+) +
+  ggplot2::geom_point(size = 2, alpha = 0.75) +
+  ggplot2::geom_vline(
+    xintercept = c(-log2(fc_cutoff), log2(fc_cutoff)),
+    linetype = "dashed",
+    color = "grey50"
+  ) +
+  ggplot2::geom_hline(
+    yintercept = -log10(p_cutoff),
+    linetype = "dashed",
+    color = "grey50"
+  ) +
+  ggplot2::scale_color_manual(
+    values = c(
+      "Greater increase in SMG" = "#D94732FF",
+      "Greater increase in NC" = "#2F6B9AFF",
+      "Not selected" = "#C6CBD0"
+    )
+  ) +
+  ggplot2::labs(
+    title = "Group-by-time interaction",
+    subtitle = "Semaglutide change minus NC change",
+    x = expression(Interaction~beta~(log[2]~scale)),
+    y = expression(-log[10]~italic(P)[interaction]),
+    color = NULL
+  ) +
+  ggplot2::theme_bw(base_size = 12) +
+  ggplot2::theme(
+    plot.title = ggplot2::element_text(face = "bold"),
+    axis.title = ggplot2::element_text(face = "bold"),
+    panel.grid.minor = ggplot2::element_blank(),
+    legend.position = "top"
+  )
+
+
+ggplot2::ggsave(
+  filename = file.path(output_dir, "Volcano.pdf"),
+  plot = interaction_volcano,
+  width = 7,
+  height = 6,
+  units = "in"
+)
+
+n_forest <- min(20, nrow(all_results))
+
+forest_data <- all_results %>%
+  dplyr::filter(
+    !is.na(Beta_interaction),
+    !is.na(CI_lower_interaction),
+    !is.na(CI_upper_interaction)
+  ) %>%
+  dplyr::arrange(P_interaction) %>%
+  dplyr::slice_head(n = n_forest) %>%
+  dplyr::mutate(
+    Metabolite = factor(
+      Metabolite,
+      levels = rev(Metabolite)
+    ),
+    Direction = ifelse(
+      Beta_interaction >= 0,
+      "Greater in SMG over time",
+      "Greater in NC over time"
+    )
+  )
+
+forest_plot <- ggplot2::ggplot(
+  forest_data,
+  ggplot2::aes(
+    x = Beta_interaction,
+    y = Metabolite,
+    color = Direction
+  )
+) +
+  ggplot2::geom_vline(
+    xintercept = 0,
+    linetype = "dashed",
+    color = "grey50"
+  ) +
+  ggplot2::geom_errorbar(
+    ggplot2::aes(
+      xmin = CI_lower_interaction,
+      xmax = CI_upper_interaction
+    ),
+    orientation = "y", width = 0.18,
+    linewidth = 0.7
+  ) +
+  ggplot2::geom_point(shape = 18, size = 2.8) +
+  ggplot2::scale_color_manual(
+    values = c(
+      "Greater in SMG over time" = "#D94732FF",
+      "Greater in NC over time" = "#2F6B9AFF"
+    )
+  ) +
+  ggplot2::labs(
+    title = "Top group-by-time interaction effects",
+    x = expression(Interaction~beta~(log[2]~scale)),
+    y = NULL,
+    color = NULL
+  ) +
+  ggplot2::theme_bw(base_size = 11) +
+  ggplot2::theme(
+    plot.title = ggplot2::element_text(face = "bold"),
+    panel.grid.minor = ggplot2::element_blank(),
+    legend.position = "top"
+  )
+
+summary_table <- data.frame(
+  Item = c(
+    "Total samples",
+    "NC Baseline",
+    "NC Week8",
+    "Semaglutide Baseline",
+    "Semaglutide Week8",
+    "Metabolites analyzed",
+    "Common time-change metabolites",
+    "Interaction P<0.05 metabolites",
+    "High-priority interaction metabolites"
+  ),
+  Value = c(
+    nrow(all_data),
+    sum(all_data$Group == "NC" & all_data$Time == "Baseline"),
+    sum(all_data$Group == "NC" & all_data$Time == "Week8"),
+    sum(all_data$Group == "Semaglutide" & all_data$Time == "Baseline"),
+    sum(all_data$Group == "Semaglutide" & all_data$Time == "Week8"),
+    ncol(metabolite_log2),
+    nrow(common_change_results),
+    nrow(interaction_results),
+    nrow(high_priority_results)
+  )
+)
+
+sample_information <- all_data %>%
+  dplyr::select(
+    SampleID, SubjectID, SubjectKey,
+    group, Group, Time, GroupTime
+  )
+
+workbook <- openxlsx::createWorkbook()
+
+openxlsx::addWorksheet(workbook, "Summary")
+openxlsx::writeData(workbook, "Summary", summary_table)
+
+openxlsx::addWorksheet(workbook, "All_results")
+openxlsx::writeData(workbook, "All_results", all_results)
+
+openxlsx::addWorksheet(workbook, "Common_time_change")
+openxlsx::writeData(workbook, "Common_time_change", common_change_results)
+
+openxlsx::addWorksheet(workbook, "Interaction_P_lt_0.05")
+openxlsx::writeData(workbook, "Interaction_P_lt_0.05", interaction_results)
+
+openxlsx::addWorksheet(workbook, "High_priority_interaction")
+openxlsx::writeData(workbook, "High_priority_interaction", high_priority_results)
+
+openxlsx::addWorksheet(workbook, "VIP_results")
+openxlsx::writeData(workbook, "VIP_results", vip_results)
+
+openxlsx::addWorksheet(workbook, "Missing_filter")
+openxlsx::writeData(workbook, "Missing_filter", missing_results)
+
+openxlsx::addWorksheet(workbook, "Sample_information")
+openxlsx::writeData(workbook, "Sample_information", sample_information)
+
+openxlsx::addWorksheet(workbook, "Pairing_summary")
+openxlsx::writeData(workbook, "Pairing_summary", paired_summary)
+
+openxlsx::saveWorkbook(
+  workbook,
+  file = file.path(
+    output_dir,
+    "MET_SMG_NC_group_time_LMM_results.xlsx"
+  ),
+  overwrite = TRUE
+)
+
+selected_output_dir <- file.path(
+  output_dir,
+  "metabolites_validation"
+)
+
+selected_single_plot_dir <- file.path(
+  selected_output_dir,
+  "Individual_metabolite_plots"
+)
+
+dir.create(
+  selected_output_dir,
+  recursive = TRUE,
+  showWarnings = FALSE
+)
+
+dir.create(
+  selected_single_plot_dir,
+  recursive = TRUE,
+  showWarnings = FALSE
+)
+
+selected_found <- intersect(
+  selected_metabolites,
+  all_results$Metabolite
+)
+
+selected_missing <- setdiff(
+  selected_metabolites,
+  all_results$Metabolite
+)
+
+selected_missing_table <- data.frame(
+  Metabolite = selected_missing,
+  Reason = rep("Not found or removed during filtering", length(selected_missing))
+)
+
+utils::write.csv(
+  selected_missing_table,
+  file.path(output_dir, "unmatched_candidates.csv"),
+  row.names = FALSE
+)
+
+for (candidate_run in seq_along(utils::head(selected_found, 1L))) {
+  selected_results <- all_results %>%
+    dplyr::filter(Metabolite %in% selected_found) %>%
+    dplyr::mutate(
+      Candidate_order = match(
+        Metabolite,
+        selected_metabolites
+      ),
+
+      FDR_interaction_candidates = stats::p.adjust(
+        P_interaction,
+        method = "BH"
+      ),
+
+      Significant_rawP = ifelse(
+        P_interaction < 0.05,
+        "Yes",
+        "No"
+      ),
+
+      Significant_FDR_candidates = ifelse(
+        FDR_interaction_candidates < 0.05,
+        "Yes",
+        "No"
+      ),
+
+      Significant_FDR_all = ifelse(
+        FDR_interaction_all < 0.05,
+        "Yes",
+        "No"
+      ),
+
+      Interaction_label = dplyr::case_when(
+        P_interaction < 0.001 ~ "***",
+        P_interaction < 0.01 ~ "**",
+        P_interaction < 0.05 ~ "*",
+        TRUE ~ ""
+      )
+    ) %>%
+    dplyr::arrange(Candidate_order)
+
+  selected_raw_significant <- selected_results %>%
+    dplyr::filter(P_interaction < 0.05) %>%
+    dplyr::arrange(P_interaction)
+
+  selected_fdr_candidates_significant <- selected_results %>%
+    dplyr::filter(FDR_interaction_candidates < 0.05) %>%
+    dplyr::arrange(FDR_interaction_candidates)
+
+  selected_fdr_all_significant <- selected_results %>%
+    dplyr::filter(FDR_interaction_all < 0.05) %>%
+    dplyr::arrange(FDR_interaction_all)
+
+  selected_long <- data.frame(
+    SampleID = rownames(metabolite_log2),
+    metabolite_log2[, selected_found, drop = FALSE],
+    check.names = FALSE
+  ) %>%
+    tidyr::pivot_longer(
+      cols = -SampleID,
+      names_to = "Metabolite",
+      values_to = "Log2_intensity"
+    ) %>%
+    dplyr::left_join(
+      all_data %>%
+        dplyr::select(
+          SampleID,
+          SubjectID,
+          SubjectKey,
+          Group,
+          Time,
+          GroupTime
+        ),
+      by = "SampleID"
+    )
+
+  selected_group_summary <- selected_long %>%
+    dplyr::group_by(Metabolite, Group, Time, GroupTime) %>%
+    dplyr::summarise(
+      N = sum(!is.na(Log2_intensity)),
+      Mean = mean(Log2_intensity, na.rm = TRUE),
+      SD = stats::sd(Log2_intensity, na.rm = TRUE),
+      SE = SD / sqrt(N),
+      Median = stats::median(Log2_intensity, na.rm = TRUE),
+      Q1 = as.numeric(stats::quantile(
+        Log2_intensity,
+        probs = 0.25,
+        na.rm = TRUE,
+        names = FALSE
+      )),
+      Q3 = as.numeric(stats::quantile(
+        Log2_intensity,
+        probs = 0.75,
+        na.rm = TRUE,
+        names = FALSE
+      )),
+      .groups = "drop"
+    ) %>%
+    dplyr::mutate(
+      Candidate_order = match(
+        Metabolite,
+        selected_metabolites
+      )
+    ) %>%
+    dplyr::arrange(Candidate_order, Group, Time)
+
+  selected_individual_changes <- selected_long %>%
+    dplyr::select(
+      SubjectID,
+      SubjectKey,
+      Group,
+      Time,
+      Metabolite,
+      Log2_intensity
+    ) %>%
+    tidyr::pivot_wider(
+      names_from = Time,
+      values_from = Log2_intensity
+    ) %>%
+    dplyr::mutate(
+      Change_Week8_minus_Baseline = Week8 - Baseline,
+      Complete_pair = !is.na(Baseline) & !is.na(Week8)
+    ) %>%
+    dplyr::arrange(Metabolite, Group, SubjectKey)
+
+  selected_validation_summary <- data.frame(
+    Item = c(
+      "Prespecified candidate metabolites",
+      "Candidates found and modeled",
+      "Candidates missing or filtered out",
+      "Interaction raw P < 0.05",
+      "Interaction FDR < 0.05 within selected candidates",
+      "Interaction FDR < 0.05 across all tested metabolites",
+      "Positive interaction estimates",
+      "Negative interaction estimates"
+    ),
+    Value = c(
+      length(selected_metabolites),
+      nrow(selected_results),
+      length(selected_missing),
+      sum(selected_results$P_interaction < 0.05, na.rm = TRUE),
+      sum(
+        selected_results$FDR_interaction_candidates < 0.05,
+        na.rm = TRUE
+      ),
+      sum(
+        selected_results$FDR_interaction_all < 0.05,
+        na.rm = TRUE
+      ),
+      sum(selected_results$Beta_interaction > 0, na.rm = TRUE),
+      sum(selected_results$Beta_interaction < 0, na.rm = TRUE)
+    ),
+    stringsAsFactors = FALSE
+  )
+
+  selected_colors <- c(
+    "NC" = "#000000FF",
+    "Semaglutide" = "#000000FF"
+  )
+
+  interaction_colors <- c(
+    "Raw P < 0.05" = "#C73E1D",
+    "Raw P >= 0.05" = "#9AA0A6"
+  )
+
+  save_selected_plot <- function(
+      plot_object,
+      file_stem,
+      width,
+      height) {
+
+    ggplot2::ggsave(
+      filename = file.path(
+        selected_output_dir,
+        paste0(file_stem, ".png")
+      ),
+      plot = plot_object,
+      width = width,
+      height = height,
+      units = "in",
+      dpi = 600,
+      bg = "white",
+      limitsize = FALSE
+    )
+
+    ggplot2::ggsave(
+      filename = file.path(
+        selected_output_dir,
+        paste0(file_stem, ".pdf")
+      ),
+      plot = plot_object,
+      width = width,
+      height = height,
+      units = "in",
+      bg = "white",
+      limitsize = FALSE,
+
+      device = list(grDevices::pdf, grDevices::cairo_pdf)[[1L + capabilities("cairo")]]
+    )
+  }
+
+  selected_forest_data <- selected_results %>%
+    dplyr::filter(
+      !is.na(Beta_interaction),
+      !is.na(CI_lower_interaction),
+      !is.na(CI_upper_interaction)
+    ) %>%
+    dplyr::arrange(Beta_interaction) %>%
+    dplyr::mutate(
+      Metabolite_plot = factor(
+        Metabolite,
+        levels = Metabolite
+      ),
+      P_group = ifelse(
+        P_interaction < 0.05,
+        "Raw P < 0.05",
+        "Raw P >= 0.05"
+      )
+    )
+
+  selected_forest_plot <- ggplot2::ggplot(
+    selected_forest_data,
+    ggplot2::aes(
+      x = Beta_interaction,
+      y = Metabolite_plot,
+      color = P_group
+    )
+  ) +
+    ggplot2::geom_vline(
+      xintercept = 0,
+      linetype = "dashed",
+      color = "#6E7781",
+      linewidth = 0.6
+    ) +
+    ggplot2::geom_errorbar(
+      ggplot2::aes(
+        xmin = CI_lower_interaction,
+        xmax = CI_upper_interaction
+      ),
+      orientation = "y", width = 0.18,
+      linewidth = 0.72
+    ) +
+    ggplot2::geom_point(shape = 18, size = 3.0) +
+    ggplot2::scale_color_manual(values = interaction_colors) +
+    ggplot2::labs(
+      title = "Validation of prespecified metabolites",
+      subtitle = paste0(
+        "Interaction = Semaglutide change - NC change; ",
+        "points show estimates and 95% CIs"
+      ),
+      x = expression(Group %*% time~interaction~beta~(log[2]~scale)),
+      y = NULL,
+      color = NULL
+    ) +
+    ggplot2::theme_classic(base_size = 11.5) +
+    ggplot2::theme(
+      plot.title = ggplot2::element_text(face = "bold", size = 16),
+      plot.subtitle = ggplot2::element_text(
+        size = 10.5,
+        color = "#4F5963"
+      ),
+      axis.text.y = ggplot2::element_text(size = 9.2),
+      axis.title.x = ggplot2::element_text(face = "bold"),
+      legend.position = "top"
+    )
+
+  save_selected_plot(
+    selected_forest_plot,
+    "Figure_1_forest",
+    width = 9.5,
+    height = 10
+  )
+
+  selected_volcano_data <- selected_results %>%
+    dplyr::mutate(
+      Minus_log10_P = -log10(pmax(P_interaction, 1e-300)),
+      P_group = ifelse(
+        P_interaction < 0.05,
+        "Raw P < 0.05",
+        "Raw P >= 0.05"
+      ),
+      Label = ifelse(
+        P_interaction < 0.05,
+        Metabolite,
+        NA_character_
+      )
+    )
+
+  selected_volcano_plot <- ggplot2::ggplot(
+    selected_volcano_data,
+    ggplot2::aes(
+      x = Beta_interaction,
+      y = Minus_log10_P,
+      color = P_group,
+      size = VIP
+    )
+  ) +
+    ggplot2::geom_vline(
+      xintercept = c(-log2(fc_cutoff), log2(fc_cutoff)),
+      linetype = "dashed",
+      color = "#9AA0A6"
+    ) +
+    ggplot2::geom_hline(
+      yintercept = -log10(0.05),
+      linetype = "dashed",
+      color = "#9AA0A6"
+    ) +
+    ggplot2::geom_point(alpha = 0.86) +
+    ggrepel::geom_text_repel(
+      ggplot2::aes(label = Label),
+      max.overlaps = Inf,
+      box.padding = 0.35,
+      point.padding = 0.25,
+      min.segment.length = 0,
+      size = 3.1,
+      color = "#26313B",
+      show.legend = FALSE
+    ) +
+    ggplot2::scale_color_manual(values = interaction_colors) +
+    ggplot2::scale_size_continuous(range = c(2.4, 6.0)) +
+    ggplot2::labs(
+      title = "Interaction effects",
+      x = expression(Group %*% time~interaction~beta~(log[2]~scale)),
+      y = expression(-log[10]~italic(P)[interaction]),
+      color = NULL,
+      size = "VIP"
+    ) +
+    ggplot2::theme_classic(base_size = 12) +
+    ggplot2::theme(
+      plot.title = ggplot2::element_text(face = "bold", size = 16),
+      legend.position = "top"
+    )
+
+  save_selected_plot(
+    selected_volcano_plot,
+    "Figure_2",
+    width = 8.5,
+    height = 6.5
+  )
+
+  selected_heatmap_long <- selected_results %>%
+    dplyr::select(
+      Metabolite,
+      Candidate_order,
+      Beta_NC_change,
+      Beta_SMG_change,
+      Beta_interaction,
+      P_interaction,
+      Interaction_label
+    ) %>%
+    tidyr::pivot_longer(
+      cols = c(
+        Beta_NC_change,
+        Beta_SMG_change,
+        Beta_interaction
+      ),
+      names_to = "Effect_type",
+      values_to = "Beta"
+    ) %>%
+    dplyr::mutate(
+      Effect_type = factor(
+        Effect_type,
+        levels = c(
+          "Beta_NC_change",
+          "Beta_SMG_change",
+          "Beta_interaction"
+        ),
+        labels = c(
+          "NC change\nWeek 8 - Baseline",
+          "Semaglutide change\nWeek 8 - Baseline",
+          "Between-group effect\nDifference in change"
+        )
+      ),
+      Metabolite = factor(
+        Metabolite,
+        levels = rev(selected_metabolites)
+      ),
+      Cell_label = ifelse(
+        Effect_type ==
+          "Between-group effect\nDifference in change",
+        paste0(sprintf("%.2f", Beta), Interaction_label),
+        sprintf("%.2f", Beta)
+      )
+    )
+
+  selected_heatmap_limit <- positive_limit(abs(selected_heatmap_long$Beta))
+
+  selected_heatmap_plot <- ggplot2::ggplot(
+    selected_heatmap_long,
+    ggplot2::aes(
+      x = Effect_type,
+      y = Metabolite,
+      fill = Beta
+    )
+  ) +
+    ggplot2::geom_tile(
+      color = "white",
+      linewidth = 0.65
+    ) +
+    ggplot2::geom_text(
+      ggplot2::aes(label = Cell_label),
+      size = 3.25,
+      color = "#17212B"
+    ) +
+    ggplot2::scale_fill_gradient2(
+      low = "#2166AC",
+      mid = "#F7F7F7",
+      high = "#B2182B",
+      midpoint = 0,
+      limits = c(-selected_heatmap_limit, selected_heatmap_limit),
+      name = expression(beta~(log[2]~scale))
+    ) +
+    ggplot2::scale_x_discrete(position = "top") +
+    ggplot2::labs(
+      title = "Longitudinal changes",
+      subtitle = "* P < 0.05; ** P < 0.01; *** P < 0.001",
+      x = NULL,
+      y = NULL
+    ) +
+    ggplot2::theme_minimal(base_size = 11) +
+    ggplot2::theme(
+      plot.title = ggplot2::element_text(face = "bold", size = 16),
+      plot.subtitle = ggplot2::element_text(
+        size = 10,
+        color = "#4F5963"
+      ),
+      axis.text.x = ggplot2::element_text(
+        face = "bold",
+        size = 10,
+        lineheight = 0.92
+      ),
+      axis.text.y = ggplot2::element_text(size = 8.7),
+      panel.grid = ggplot2::element_blank(),
+      legend.position = "bottom"
+    )
+
+  save_selected_plot(
+    selected_heatmap_plot,
+    "Figure_3",
+    width = 10.5,
+    height = 10.5
+  )
+
+  selected_quadrant_data <- selected_results %>%
+    dplyr::mutate(
+      P_group = ifelse(
+        P_interaction < 0.05,
+        "Raw P < 0.05",
+        "Raw P >= 0.05"
+      ),
+      Label = ifelse(
+        P_interaction < 0.05,
+        Metabolite,
+        NA_character_
+      )
+    )
+
+  quadrant_limit <- positive_limit(abs(c(
+      selected_quadrant_data$Beta_NC_change,
+      selected_quadrant_data$Beta_SMG_change
+    )))
+
+  selected_quadrant_plot <- ggplot2::ggplot(
+    selected_quadrant_data,
+    ggplot2::aes(
+      x = Beta_NC_change,
+      y = Beta_SMG_change,
+      color = P_group
+    )
+  ) +
+    ggplot2::geom_abline(
+      slope = 1,
+      intercept = 0,
+      linetype = "dashed",
+      color = "#6E7781"
+    ) +
+    ggplot2::geom_hline(
+      yintercept = 0,
+      color = "#C7CCD1",
+      linewidth = 0.45
+    ) +
+    ggplot2::geom_vline(
+      xintercept = 0,
+      color = "#C7CCD1",
+      linewidth = 0.45
+    ) +
+    ggplot2::geom_point(size = 3.2, alpha = 0.88) +
+    ggrepel::geom_text_repel(
+      ggplot2::aes(label = Label),
+      max.overlaps = Inf,
+      size = 3,
+      color = "#26313B",
+      show.legend = FALSE
+    ) +
+    ggplot2::scale_color_manual(values = interaction_colors) +
+    ggplot2::coord_equal(
+      xlim = c(-quadrant_limit, quadrant_limit),
+      ylim = c(-quadrant_limit, quadrant_limit)
+    ) +
+    ggplot2::labs(
+      title = "Semaglutide versus NC longitudinal",
+      x = expression(NC~change~beta),
+      y = expression(Semaglutide~change~beta),
+      color = NULL
+    ) +
+    ggplot2::theme_classic(base_size = 12) +
+    ggplot2::theme(
+      plot.title = ggplot2::element_text(face = "bold", size = 16),
+      legend.position = "top"
+    )
+
+  save_selected_plot(
+    selected_quadrant_plot,
+    "Figure_4",
+    width = 8,
+    height = 7
+  )
+
+  selected_trajectory_summary <- selected_group_summary %>%
+    dplyr::mutate(
+      Metabolite = factor(
+        Metabolite,
+        levels = selected_metabolites
+      )
+    )
+
+  selected_trajectory_plot <- ggplot2::ggplot(
+    selected_trajectory_summary,
+    ggplot2::aes(
+      x = Time,
+      y = Mean,
+      group = Group,
+      color = Group
+    )
+  ) +
+    ggplot2::geom_line(linewidth = 0.75) +
+    ggplot2::geom_point(size = 2.1) +
+    ggplot2::geom_errorbar(
+      ggplot2::aes(
+        ymin = Mean - SE,
+        ymax = Mean + SE
+      ),
+      width = 0.08,
+      linewidth = 0.55
+    ) +
+    ggplot2::facet_wrap(
+      ~ Metabolite,
+      scales = "free_y",
+      ncol = 4
+    ) +
+    ggplot2::scale_color_manual(values = selected_colors) +
+    ggplot2::labs(
+      title = "prespecified metabolites",
+      x = NULL,
+      y = expression(log[2]~intensity),
+      color = NULL
+    ) +
+    ggplot2::theme_classic(base_size = 10) +
+    ggplot2::theme(
+      plot.title = ggplot2::element_text(face = "bold", size = 17),
+      strip.text = ggplot2::element_text(face = "bold", size = 8.8),
+      legend.position = "top",
+      axis.text.x = ggplot2::element_text(size = 8.5)
+    )
+
+  save_selected_plot(
+    selected_trajectory_plot,
+    "Figure_5",
+    width = 14,
+    height = 15
+  )
+
+  selected_p_heatmap <- selected_results %>%
+    dplyr::select(
+      Metabolite,
+      P_NC_change,
+      P_SMG_change,
+      P_interaction
+    ) %>%
+    tidyr::pivot_longer(
+      cols = c(
+        P_NC_change,
+        P_SMG_change,
+        P_interaction
+      ),
+      names_to = "Test",
+      values_to = "P_value"
+    ) %>%
+    dplyr::mutate(
+      Test = factor(
+        Test,
+        levels = c(
+          "P_NC_change",
+          "P_SMG_change",
+          "P_interaction"
+        ),
+        labels = c(
+          "NC",
+          "Semaglutidee",
+          "interaction"
+        )
+      ),
+      Metabolite = factor(
+        Metabolite,
+        levels = rev(selected_metabolites)
+      ),
+      Minus_log10_P = -log10(pmax(P_value, 1e-300)),
+      P_label = dplyr::case_when(
+        P_value < 0.001 ~ "***",
+        P_value < 0.01 ~ "**",
+        P_value < 0.05 ~ "*",
+        TRUE ~ ""
+      )
+    )
+
+  selected_p_heatmap_plot <- ggplot2::ggplot(
+    selected_p_heatmap,
+    ggplot2::aes(
+      x = Test,
+      y = Metabolite,
+      fill = Minus_log10_P
+    )
+  ) +
+    ggplot2::geom_tile(color = "white", linewidth = 0.65) +
+    ggplot2::geom_text(
+      ggplot2::aes(label = P_label),
+      size = 4.0,
+      color = "#111111"
+    ) +
+    ggplot2::scale_fill_gradient(
+      low = "#F2F3F5",
+      high = "#B2182B",
+      name = expression(-log[10]~italic(P))
+    ) +
+    ggplot2::scale_x_discrete(position = "top") +
+    ggplot2::labs(
+      title = "Statistical evidence across longitudinal contrasts",
+      subtitle = "* P < 0.05; ** P < 0.01; *** P < 0.001",
+      x = NULL,
+      y = NULL
+    ) +
+    ggplot2::theme_minimal(base_size = 11) +
+    ggplot2::theme(
+      plot.title = ggplot2::element_text(face = "bold", size = 16),
+      axis.text.x = ggplot2::element_text(face = "bold", size = 10),
+      axis.text.y = ggplot2::element_text(size = 8.7),
+      panel.grid = ggplot2::element_blank(),
+      legend.position = "bottom"
+    )
+
+  save_selected_plot(
+    selected_p_heatmap_plot,
+    "Figure_6",
+    width = 10,
+    height = 10.5
+  )
+
+  safe_file_name <- function(x) {
+    gsub("[^A-Za-z0-9_-]", "_", x)
+  }
+
+  for (current_metabolite in selected_found) {
+
+    current_data <- selected_long %>%
+      dplyr::filter(Metabolite == current_metabolite)
+
+    current_result <- selected_results %>%
+      dplyr::filter(Metabolite == current_metabolite)
+
+    current_subtitle <- paste0(
+      "Interaction beta = ",
+      sprintf("%.3f", current_result$Beta_interaction[1]),
+      "; P = ",
+      format.pval(
+        current_result$P_interaction[1],
+        digits = 3,
+        eps = 0.001
+      ),
+      "; FDR_candidates = ",
+      format.pval(
+        current_result$FDR_interaction_candidates[1],
+        digits = 3,
+        eps = 0.001
+      )
+    )
+
+    current_plot <- ggplot2::ggplot(
+      current_data,
+      ggplot2::aes(
+        x = Time,
+        y = Log2_intensity,
+        color = Group
+      )
+    ) +
+      ggplot2::geom_line(
+        ggplot2::aes(group = SubjectKey),
+        alpha = 0.18,
+        linewidth = 0.45
+      ) +
+      ggplot2::geom_point(
+        alpha = 0.38,
+        size = 1.5,
+        position = ggplot2::position_jitter(width = 0.035)
+      ) +
+      ggplot2::stat_summary(
+        ggplot2::aes(group = Group),
+        fun = mean,
+        geom = "line",
+        linewidth = 1.15
+      ) +
+      ggplot2::stat_summary(
+        fun = mean,
+        geom = "point",
+        size = 3.2,
+        shape = 21,
+        fill = "white",
+        stroke = 1
+      ) +
+      ggplot2::stat_summary(
+        fun.data = ggplot2::mean_se,
+        geom = "errorbar",
+        width = 0.08,
+        linewidth = 0.75
+      ) +
+      ggplot2::facet_wrap(~ Group, nrow = 1) +
+      ggplot2::scale_color_manual(values = selected_colors) +
+      ggplot2::labs(
+        title = current_metabolite,
+        subtitle = current_subtitle,
+        x = NULL,
+        y = expression(log[2]~intensity)
+      ) +
+      ggplot2::theme_classic(base_size = 12) +
+      ggplot2::theme(
+        plot.title = ggplot2::element_text(face = "bold", size = 15),
+        plot.subtitle = ggplot2::element_text(
+          size = 10,
+          color = "#4F5963"
+        ),
+        strip.text = ggplot2::element_text(face = "bold"),
+        legend.position = "none"
+      )
+
+    ggplot2::ggsave(
+      filename = file.path(
+        selected_single_plot_dir,
+        paste0(safe_file_name(current_metabolite), ".png")
+      ),
+      plot = current_plot,
+      width = 7.2,
+      height = 4.8,
+      units = "in",
+      dpi = 600,
+      bg = "white"
+    )
+  }
+
+  selected_workbook <- openxlsx::createWorkbook()
+
+  openxlsx::addWorksheet(selected_workbook, "Summary")
+  openxlsx::writeData(
+    selected_workbook,
+    "Summary",
+    selected_validation_summary
+  )
+
+  openxlsx::addWorksheet(selected_workbook, "candidates_results")
+  openxlsx::writeData(
+    selected_workbook,
+    "candidates_results",
+    selected_results
+  )
+
+  openxlsx::addWorksheet(selected_workbook, "Raw_P_lt_0.05")
+  openxlsx::writeData(
+    selected_workbook,
+    "Raw_P_lt_0.05",
+    selected_raw_significant
+  )
+
+  openxlsx::addWorksheet(selected_workbook, "FDR_candidates_lt_0.05")
+  openxlsx::writeData(
+    selected_workbook,
+    "FDR_candidates_lt_0.05",
+    selected_fdr_candidates_significant
+  )
+
+  openxlsx::addWorksheet(selected_workbook, "FDR_all_lt_0.05")
+  openxlsx::writeData(
+    selected_workbook,
+    "FDR_all_lt_0.05",
+    selected_fdr_all_significant
+  )
+
+  openxlsx::addWorksheet(selected_workbook, "Group_summary")
+  openxlsx::writeData(
+    selected_workbook,
+    "Group_summary",
+    selected_group_summary
+  )
+
+  openxlsx::addWorksheet(selected_workbook, "Individual_changes")
+  openxlsx::writeData(
+    selected_workbook,
+    "Individual_changes",
+    selected_individual_changes
+  )
+
+  openxlsx::addWorksheet(selected_workbook, "Missing_candidates")
+  openxlsx::writeData(
+    selected_workbook,
+    "Missing_candidates",
+    selected_missing_table
+  )
+
+  openxlsx::saveWorkbook(
+    selected_workbook,
+    file = file.path(
+      selected_output_dir,
+      "candidates_metabolites_results.xlsx"
+    ),
+    overwrite = TRUE
+  )
+
+  publication_dir <- file.path(
+    selected_output_dir,
+    "Publication_figures"
+  )
+
+  dir.create(publication_dir, recursive = TRUE, showWarnings = FALSE)
+
+  group_colors_publication <- c(
+    "NC" = "#000000FF",
+    "Semaglutide" = "#000000FF"
+  )
+
+  effect_colors_publication <- c(
+    low = "black",
+    mid = "#F4F2F0",
+    high = "black"
+  )
+
+  category_colors_publication <- c(
+    "Bile acids" = "#4DBBD5FF",
+    "Energy metabolism intermediates" = "#00A087FF",
+    "Amino acid derivatives" ="#E64B35FF",
+    "Other metabolites" =  "#3C5488FF"
+  )
+
+  metabolite_name_map <- stats::setNames(
+    dplyr::coalesce(dplyr::na_if(trimws(as.character(annotation$Metabolite_name)), ""), annotation$Metabolite),
+    annotation$Metabolite
+  )
+  metabolite_category_map <- stats::setNames(
+    dplyr::coalesce(dplyr::na_if(trimws(as.character(annotation$Category)), ""), "Other metabolites"),
+    annotation$Metabolite
+  )
+
+  publication_results <- selected_results %>%
+    dplyr::mutate(
+      Metabolite_name = dplyr::if_else(
+        Metabolite %in% names(metabolite_name_map),
+        unname(metabolite_name_map[Metabolite]),
+        Metabolite
+      ),
+      Category = dplyr::if_else(
+        Metabolite %in% names(metabolite_category_map),
+        unname(metabolite_category_map[Metabolite]),
+        "Other metabolites"
+      ),
+      Category = factor(
+        Category,
+        levels = c(
+          "Bile acids",
+          "Energy metabolism intermediates",
+          "Amino acid derivatives",
+          "Other metabolites"
+        )
+      ),
+      P_exact = dplyr::case_when(
+        is.na(P_interaction) ~ "NA",
+        P_interaction < 0.001 ~ "<0.001",
+        TRUE ~ sprintf("%.3f", P_interaction)
+      ),
+      P_status = dplyr::if_else(
+        !is.na(P_interaction) & P_interaction < 0.05,
+        "P < 0.05",
+        "P >= 0.05"
+      )
+    ) %>%
+    dplyr::arrange(Category, dplyr::desc(Beta_SMG_change)) %>%
+    dplyr::mutate(Publication_order = dplyr::row_number())
+
+  publication_levels <- rev(publication_results$Metabolite_name)
+
+  publication_heatmap_long <- publication_results %>%
+    dplyr::select(
+      Metabolite,
+      Metabolite_name,
+      Category,
+      Publication_order,
+      Beta_NC_change,
+      Beta_SMG_change,
+      Beta_interaction,
+      P_interaction,
+      P_exact
+    ) %>%
+    tidyr::pivot_longer(
+      cols = c(
+        Beta_NC_change,
+        Beta_SMG_change,
+        Beta_interaction
+      ),
+      names_to = "Effect_type",
+      values_to = "Effect"
+    ) %>%
+    dplyr::mutate(
+      Effect_type = factor(
+        Effect_type,
+        levels = c(
+          "Beta_NC_change",
+          "Beta_SMG_change",
+          "Beta_interaction"
+        ),
+        labels = c(
+          "NC change\nWeek 8 - Baseline",
+          "Semaglutide change\nWeek 8 - Baseline",
+          "Between-group effect\nDifference in change"
+        )
+      ),
+      Metabolite_name = factor(
+        Metabolite_name,
+        levels = publication_levels
+      ),
+
+      Colour_effect = sign(Effect) * sqrt(abs(Effect))
+    )
+
+  publication_annotation <- publication_results %>%
+    dplyr::transmute(
+      Metabolite_name = factor(
+        Metabolite_name,
+        levels = publication_levels
+      ),
+      Category
+    )
+
+  publication_p_table <- publication_results %>%
+    dplyr::transmute(
+      Metabolite_name = factor(
+        Metabolite_name,
+        levels = publication_levels
+      ),
+      P_exact,
+      Significant = !is.na(P_interaction) & P_interaction < 0.05
+    )
+
+  raw_effect_limit <- positive_limit(abs(publication_heatmap_long$Effect))
+
+  colour_effect_limit <- sqrt(raw_effect_limit)
+  raw_effect_breaks <- pretty(
+    c(-raw_effect_limit, raw_effect_limit),
+    n = 5
+  )
+  raw_effect_breaks <- raw_effect_breaks[
+    raw_effect_breaks >= -raw_effect_limit &
+      raw_effect_breaks <= raw_effect_limit
+  ]
+  raw_effect_breaks <- sort(unique(c(raw_effect_breaks, 0)))
+  colour_effect_breaks <- sign(raw_effect_breaks) *
+    sqrt(abs(raw_effect_breaks))
+
+  p_pub_annotation <- ggplot2::ggplot(
+    publication_annotation,
+    ggplot2::aes(y = Metabolite_name)
+  ) +
+    ggplot2::geom_tile(
+      ggplot2::aes(x = 0, fill = Category),
+      width = 0.04,
+      height = 0.78,
+      color = "white",
+      linewidth = 0.25
+    ) +
+    ggplot2::geom_text(
+      ggplot2::aes(x = 0.14, label = Metabolite_name),
+      hjust = 0,
+      size = 3.05,
+      color = "#17212B"
+    ) +
+    ggplot2::scale_fill_manual(
+      values = category_colors_publication,
+      drop = FALSE,
+      name = "Metabolite class"
+    ) +
+    ggplot2::scale_x_continuous(
+      limits = c(-0.10, 1.55),
+      expand = c(0, 0)
+    ) +
+    ggplot2::scale_y_discrete(
+      limits = publication_levels,
+      drop = FALSE,
+      expand = ggplot2::expansion(add = 0)
+    ) +
+    ggplot2::coord_cartesian(clip = "off") +
+    ggplot2::labs(title = "Metabolite") +
+    ggplot2::theme_void(base_family = "sans") +
+    ggplot2::theme(
+      plot.title = ggplot2::element_text(
+        face = "bold",
+        size = 10.5,
+        hjust = 0
+      ),
+      legend.position = "bottom",
+      legend.title = ggplot2::element_text(face = "bold", size = 8.5),
+      legend.text = ggplot2::element_text(size = 7.8),
+      plot.margin = ggplot2::margin(16, 4, 0, 3)
+    )
+
+  p_pub_heatmap <- ggplot2::ggplot(
+    publication_heatmap_long,
+    ggplot2::aes(
+      x = Effect_type,
+      y = Metabolite_name,
+      fill = Colour_effect
+    )
+  ) +
+    ggplot2::geom_tile(
+      width = 0.80,
+      height = 0.78,
+      color = "white",
+      linewidth = 0.35
+    ) +
+    ggplot2::scale_fill_gradient2(
+      low = effect_colors_publication["low"],
+      mid = effect_colors_publication["mid"],
+      high = effect_colors_publication["high"],
+      midpoint = 0,
+      limits = c(-colour_effect_limit, colour_effect_limit),
+      breaks = colour_effect_breaks,
+      labels = sprintf("%.1f", raw_effect_breaks),
+      oob = scales::squish,
+      name = expression(beta~(log[2]~scale))
+    ) +
+    ggplot2::scale_x_discrete(
+      position = "top",
+      expand = ggplot2::expansion(add = 0)
+    ) +
+    ggplot2::scale_y_discrete(
+      limits = publication_levels,
+      drop = FALSE,
+      expand = ggplot2::expansion(add = 0)
+    ) +
+    ggplot2::guides(
+      fill = ggplot2::guide_colorbar(
+        direction = "horizontal",
+        title.position = "top",
+        title.hjust = 0.5,
+        barwidth = grid::unit(5.0, "cm"),
+        barheight = grid::unit(0.35, "cm")
+      )
+    ) +
+    ggplot2::theme_minimal(base_size = 10.5) +
+    ggplot2::theme(
+      axis.title = ggplot2::element_blank(),
+      axis.text.y = ggplot2::element_blank(),
+      axis.text.x = ggplot2::element_text(
+        face = "bold",
+        size = 9.0,
+        lineheight = 0.92,
+        color = "#17212B"
+      ),
+      axis.ticks = ggplot2::element_blank(),
+      panel.grid = ggplot2::element_blank(),
+      panel.border = ggplot2::element_rect(
+        color = "#CBD1D6",
+        fill = NA,
+        linewidth = 0.55
+      ),
+      legend.position = "bottom",
+      plot.margin = ggplot2::margin(16, 2, 0, 0)
+    )
+
+  p_pub_pvalue <- ggplot2::ggplot(
+    publication_p_table,
+    ggplot2::aes(y = Metabolite_name)
+  ) +
+    ggplot2::geom_text(
+      ggplot2::aes(
+        x = 0,
+        label = P_exact,
+        fontface = ifelse(Significant, "bold", "plain"),
+        color = Significant
+      ),
+      size = 3.05
+    ) +
+    ggplot2::scale_color_manual(
+      values = c(
+        "TRUE" = "#C73E1D",
+        "FALSE" = "#4F5963"
+      ),
+      guide = "none"
+    ) +
+    ggplot2::scale_y_discrete(
+      limits = publication_levels,
+      drop = FALSE,
+      expand = ggplot2::expansion(add = 0)
+    ) +
+    ggplot2::scale_x_continuous(limits = c(-0.7, 0.7)) +
+    ggplot2::labs(title = expression(italic(P)[interaction])) +
+    ggplot2::theme_void(base_family = "sans") +
+    ggplot2::theme(
+      plot.title = ggplot2::element_text(
+        face = "bold",
+        size = 9.5,
+        hjust = 0.5
+      ),
+      plot.margin = ggplot2::margin(16, 0, 0, 0)
+    )
+
+  figure_A_publication <- (
+    p_pub_annotation | p_pub_heatmap | p_pub_pvalue
+  ) +
+    patchwork::plot_layout(
+      widths = c(2.25, 2.55, 0.55),
+      guides = "keep"
+    ) +
+    patchwork::plot_annotation(
+      title = "Longitudinal changes in prespecified metabolites",
+      subtitle = paste0(
+        "Linear mixed-effects model: log2(intensity) ~ group x time + ",
+        "(1 | participant)"
+      ),
+      caption = paste0(
+        "Between-group effect = Semaglutide change - NC change. ",
+        "Colour intensity uses signed square-root scaling for display only."
+      ),
+      theme = ggplot2::theme(
+        plot.title = ggplot2::element_text(
+          face = "bold",
+          size = 18,
+          hjust = 0.5,
+          color = "#17212B"
+        ),
+        plot.subtitle = ggplot2::element_text(
+          size = 10.5,
+          hjust = 0.5,
+          color = "#56616B"
+        ),
+        plot.caption = ggplot2::element_text(
+          size = 8.5,
+          hjust = 1,
+          color = "#56616B"
+        )
+      )
+    )
+
+  save_selected_plot(
+    figure_A_publication,
+    file.path(
+      "Publication_figures",
+      "Figure_A"
+    ),
+    width = 13.2,
+    height = max(8.0, 0.24 * nrow(publication_results) + 3.2)
+  )
+
+  forest_publication <- publication_results %>%
+    dplyr::filter(
+      is.finite(Beta_interaction),
+      is.finite(CI_lower_interaction),
+      is.finite(CI_upper_interaction)
+    ) %>%
+    dplyr::arrange(Category, dplyr::desc(Beta_interaction)) %>%
+    dplyr::mutate(
+      Metabolite_name = factor(
+        Metabolite_name,
+        levels = rev(unique(Metabolite_name))
+      )
+    )
+
+  p_pub_forest <- ggplot2::ggplot(
+    forest_publication,
+    ggplot2::aes(
+      x = Beta_interaction,
+      y = Metabolite_name
+    )
+  ) +
+    ggplot2::geom_vline(
+      xintercept = 0,
+      linetype = "dashed",
+      linewidth = 0.55,
+      color = "#8A939B"
+    ) +
+    ggplot2::geom_errorbar(
+      ggplot2::aes(
+        xmin = CI_lower_interaction,
+        xmax = CI_upper_interaction,
+        color = P_status
+      ),
+      orientation = "y", width = 0,
+      linewidth = 0.72
+    ) +
+    ggplot2::geom_point(
+      ggplot2::aes(
+        fill = P_status,
+        color = P_status
+      ),
+      shape = 23,
+      size = 3.0,
+      stroke = 0.65
+    ) +
+    ggplot2::scale_color_manual(
+      values = c(
+        "P < 0.05" = "#C73E1D",
+        "P >= 0.05" = "#7F8993"
+      )
+    ) +
+    ggplot2::scale_fill_manual(
+      values = c(
+        "P < 0.05" = "#E64B35FF",
+        "P >= 0.05" = "white"
+      )
+    ) +
+    ggplot2::labs(
+      title = "interaction effects",
+      x = expression(beta[interaction]~"(95% CI)"),
+      y = NULL,
+      color = NULL,
+      fill = NULL
+    ) +
+    ggplot2::theme_classic(base_size = 11) +
+    ggplot2::theme(
+      plot.title = ggplot2::element_text(
+        face = "bold",
+        size = 17,
+        color = "#17212B"
+      ),
+      plot.subtitle = ggplot2::element_text(
+        size = 10.5,
+        color = "#56616B"
+      ),
+      axis.text.y = ggplot2::element_text(size = 8.7),
+      axis.title.x = ggplot2::element_text(face = "bold"),
+      legend.position = "top",
+      legend.justification = "left",
+      plot.margin = ggplot2::margin(8, 0, 6, 8)
+    )
+
+  p_pub_forest_p <- ggplot2::ggplot(
+    forest_publication,
+    ggplot2::aes(y = Metabolite_name)
+  ) +
+    ggplot2::geom_text(
+      ggplot2::aes(
+        x = 0,
+        label = P_exact,
+        color = P_status,
+        fontface = ifelse(P_status == "P < 0.05", "bold", "plain")
+      ),
+      size = 3.0
+    ) +
+    ggplot2::scale_color_manual(
+      values = c(
+        "P < 0.05" = "#C73E1D",
+        "P >= 0.05" = "#4F5963"
+      ),
+      guide = "none"
+    ) +
+    ggplot2::scale_x_continuous(limits = c(-0.75, 0.75)) +
+    ggplot2::labs(title = expression(italic(P)[interaction])) +
+    ggplot2::theme_void(base_family = "sans") +
+    ggplot2::theme(
+      plot.title = ggplot2::element_text(
+        face = "bold",
+        size = 10,
+        hjust = 0.5
+      ),
+      plot.margin = ggplot2::margin(81, 2, 6, 0)
+    )
+
+  figure_B_publication <- p_pub_forest + p_pub_forest_p +
+    patchwork::plot_layout(widths = c(4.5, 0.65))
+
+  save_selected_plot(
+    figure_B_publication,
+    file.path(
+      "Publication_figures",
+      "Figure_B"
+    ),
+    width = 10.8,
+    height = max(8.2, 0.25 * nrow(forest_publication) + 2.6)
+  )
+
+  n_representative <- min(6, nrow(publication_results))
+
+  representative_results <- publication_results %>%
+    dplyr::filter(!is.na(P_interaction)) %>%
+    dplyr::arrange(P_interaction, dplyr::desc(abs(Beta_interaction))) %>%
+    dplyr::slice_head(n = n_representative) %>%
+    dplyr::mutate(
+      Panel_label = paste0(
+        Metabolite_name,
+        "\n",
+        "Pint = ",
+        P_exact
+      )
+    )
+
+  representative_summary <- selected_group_summary %>%
+    dplyr::inner_join(
+      representative_results %>%
+        dplyr::select(
+          Metabolite,
+          Metabolite_name,
+          Panel_label,
+          P_interaction
+        ),
+      by = "Metabolite"
+    ) %>%
+    dplyr::mutate(
+      Panel_label = factor(
+        Panel_label,
+        levels = representative_results$Panel_label
+      )
+    )
+
+  figure_C_publication <- ggplot2::ggplot(
+    representative_summary,
+    ggplot2::aes(
+      x = Time,
+      y = Mean,
+      group = Group,
+      color = Group
+    )
+  ) +
+    ggplot2::geom_line(linewidth = 0.95) +
+    ggplot2::geom_errorbar(
+      ggplot2::aes(
+        ymin = Mean - SE,
+        ymax = Mean + SE
+      ),
+      width = 0.07,
+      linewidth = 0.65
+    ) +
+    ggplot2::geom_point(
+      ggplot2::aes(fill = Group),
+      shape = 21,
+      size = 3.2,
+      stroke = 0.8,
+      color = "white"
+    ) +
+    ggplot2::facet_wrap(
+      ~ Panel_label,
+      scales = "free_y",
+      ncol = 3
+    ) +
+    ggplot2::scale_color_manual(
+      values = group_colors_publication
+    ) +
+    ggplot2::scale_fill_manual(
+      values = group_colors_publication
+    ) +
+    ggplot2::scale_x_discrete(
+      labels = c(
+        "Baseline" = "Baseline",
+        "Week8" = "Week 8"
+      )
+    ) +
+    ggplot2::labs(
+      title = "Representative metabolite trajectories",
+      subtitle = "Mean +/- SE of log2-transformed intensity",
+      x = NULL,
+      y = expression(log[2]~intensity),
+      color = NULL,
+      fill = NULL
+    ) +
+    ggplot2::theme_classic(base_size = 11) +
+    ggplot2::theme(
+      plot.title = ggplot2::element_text(
+        face = "bold",
+        size = 17,
+        color = "#17212B"
+      ),
+      plot.subtitle = ggplot2::element_text(
+        size = 10.5,
+        color = "#56616B"
+      ),
+      strip.background = ggplot2::element_rect(
+        fill = "#F3F5F7",
+        color = NA
+      ),
+      strip.text = ggplot2::element_text(
+        face = "bold",
+        size = 9.0,
+        lineheight = 0.95,
+        color = "#17212B",
+        margin = ggplot2::margin(6, 4, 6, 4)
+      ),
+      axis.text = ggplot2::element_text(color = "#303A43"),
+      axis.title.y = ggplot2::element_text(face = "bold"),
+      legend.position = "top",
+      legend.justification = "left",
+      panel.spacing = grid::unit(1.0, "lines")
+    )
+
+  save_selected_plot(
+    figure_C_publication,
+    file.path(
+      "figures",
+      "Figure_C"
+    ),
+    width = 11.5,
+    height = 7.6
+  )
+
+  openxlsx::write.xlsx(
+    list(
+      Publication_results = publication_results,
+      Representative_metabolites = representative_results,
+      Representative_summary = representative_summary
+    ),
+    file = file.path(
+      publication_dir,
+      "source_data.xlsx"
+    ),
+    rowNames = FALSE,
+    overwrite = TRUE
+  )
+
+  top_forest_data <- publication_results %>%
+    dplyr::filter(
+      is.finite(Beta_interaction),
+      is.finite(CI_lower_interaction),
+      is.finite(CI_upper_interaction)
+    ) %>%
+    dplyr::arrange(
+      Category,
+      dplyr::desc(Beta_interaction)
+    ) %>%
+    dplyr::mutate(
+      Plot_order = dplyr::row_number(),
+      Metabolite_plot = factor(
+        Metabolite_name,
+        levels = rev(Metabolite_name)
+      ),
+      Forest_status = dplyr::case_when(
+        P_interaction < 0.05 & Beta_interaction > 0 ~
+          "Significant: Semaglutide-favoured",
+        P_interaction < 0.05 & Beta_interaction < 0 ~
+          "Significant: NC-favoured",
+        TRUE ~ "Not significant"
+      ),
+      Effect_CI_label = paste0(
+        sprintf("%.2f", Beta_interaction),
+        " (",
+        sprintf("%.2f", CI_lower_interaction),
+        ", ",
+        sprintf("%.2f", CI_upper_interaction),
+        ")"
+      ),
+      P_label_top = dplyr::case_when(
+        P_interaction < 0.001 ~ "<0.001",
+        TRUE ~ sprintf("%.3f", P_interaction)
+      ),
+      FDR_label_top = dplyr::case_when(
+        is.na(FDR_interaction_candidates) ~ "NA",
+        FDR_interaction_candidates < 0.001 ~ "<0.001",
+        TRUE ~ sprintf("%.3f", FDR_interaction_candidates)
+      )
+    )
+
+  top_forest_levels <- levels(top_forest_data$Metabolite_plot)
+
+  top_forest_colors <- c(
+    "Significant: Semaglutide-favoured" = "#D94732FF",
+    "Significant: NC-favoured" = "#2F6B9AFF",
+    "Not significant" = "#8B949C"
+  )
+
+  top_forest_fills <- c(
+    "Significant: Semaglutide-favoured" = "#D94732FF",
+    "Significant: NC-favoured" = "#2F6B9AFF",
+    "Not significant" = "white"
+  )
+
+  forest_ci_limit <- positive_limit(abs(c(
+      top_forest_data$CI_lower_interaction,
+      top_forest_data$CI_upper_interaction
+    )))
+
+  forest_ci_limit <- forest_ci_limit * 1.08
+  forest_axis_breaks <- pretty(
+    c(-forest_ci_limit, forest_ci_limit),
+    n = 5
+  )
+
+  top_label_panel <- ggplot2::ggplot(
+    top_forest_data,
+    ggplot2::aes(y = Metabolite_plot)
+  ) +
+    ggplot2::geom_tile(
+      ggplot2::aes(x = 0, fill = Category),
+      width = 0.04,
+      height = 0.86,
+      color = "white",
+      linewidth = 0.25
+    ) +
+    ggplot2::geom_text(
+      ggplot2::aes(
+        x = 0.13,
+        label = Metabolite_name,
+        fontface = ifelse(P_interaction < 0.05, "bold", "plain")
+      ),
+      hjust = 0,
+      size = 3.05,
+      color = "#18232D"
+    ) +
+    ggplot2::scale_fill_manual(
+      values = category_colors_publication,
+      drop = FALSE,
+      name = "Metabolite class"
+    ) +
+    ggplot2::scale_x_continuous(
+      limits = c(-0.10, 1.60),
+      expand = c(0, 0)
+    ) +
+    ggplot2::scale_y_discrete(
+      limits = top_forest_levels,
+      drop = FALSE,
+      expand = ggplot2::expansion(add = c(0.35, 0.35))
+    ) +
+    ggplot2::coord_cartesian(clip = "off") +
+    ggplot2::labs(title = "Metabolite") +
+    ggplot2::theme_void(base_family = "sans") +
+    ggplot2::theme(
+      plot.title = ggplot2::element_text(
+        face = "bold",
+        size = 10.5,
+        hjust = 0,
+        color = "#18232D",
+        margin = ggplot2::margin(b = 8)
+      ),
+      legend.position = "bottom",
+      legend.justification = "left",
+      legend.title = ggplot2::element_text(face = "bold", size = 8.7),
+      legend.text = ggplot2::element_text(size = 7.8),
+      legend.key.height = grid::unit(0.36, "cm"),
+      legend.key.width = grid::unit(0.36, "cm"),
+      plot.margin = ggplot2::margin(14, 4, 0, 4)
+    )
+
+  top_forest_panel <- ggplot2::ggplot(
+    top_forest_data,
+    ggplot2::aes(
+      x = Beta_interaction,
+      y = Metabolite_plot
+    )
+  ) +
+    ggplot2::geom_vline(
+      xintercept = 0,
+      linetype = "dashed",
+      linewidth = 0.55,
+      color = "#7F8993"
+    ) +
+    ggplot2::geom_errorbar(
+      data = top_forest_data %>%
+        dplyr::filter(Forest_status == "Not significant"),
+      ggplot2::aes(
+        xmin = CI_lower_interaction,
+        xmax = CI_upper_interaction
+      ),
+      orientation = "y", width = 0,
+      linewidth = 0.72,
+      color = "#A8B0B7"
+    ) +
+    ggplot2::geom_errorbar(
+      data = top_forest_data %>%
+        dplyr::filter(Forest_status != "Not significant"),
+      ggplot2::aes(
+        xmin = CI_lower_interaction,
+        xmax = CI_upper_interaction,
+        color = Forest_status
+      ),
+      orientation = "y", width = 0,
+      linewidth = 0.88
+    ) +
+    ggplot2::geom_point(
+      ggplot2::aes(
+        color = Forest_status,
+        fill = Forest_status
+      ),
+      shape = 23,
+      size = 3.15,
+      stroke = 0.75
+    ) +
+    ggplot2::scale_color_manual(
+      values = top_forest_colors,
+      breaks = names(top_forest_colors),
+      name = NULL
+    ) +
+    ggplot2::scale_fill_manual(
+      values = top_forest_fills,
+      breaks = names(top_forest_fills),
+      name = NULL
+    ) +
+    ggplot2::scale_x_continuous(
+      limits = c(-forest_ci_limit, forest_ci_limit),
+      breaks = forest_axis_breaks,
+      expand = ggplot2::expansion(mult = c(0.02, 0.02))
+    ) +
+    ggplot2::scale_y_discrete(
+      limits = top_forest_levels,
+      drop = FALSE,
+      expand = ggplot2::expansion(add = c(0.35, 0.35))
+    ) +
+    ggplot2::labs(
+      title = "Group x time effect",
+      x = expression(
+        beta[interaction]~"(Semaglutide change - NC change)"
+      ),
+      y = NULL
+    ) +
+    ggplot2::theme_classic(base_size = 10.5) +
+    ggplot2::theme(
+      plot.title = ggplot2::element_text(
+        face = "bold",
+        size = 10.5,
+        hjust = 0.5,
+        color = "#18232D",
+        margin = ggplot2::margin(b = 8)
+      ),
+      axis.text.y = ggplot2::element_blank(),
+      axis.ticks.y = ggplot2::element_blank(),
+      axis.title.x = ggplot2::element_text(
+        face = "bold",
+        size = 9.5,
+        margin = ggplot2::margin(t = 7)
+      ),
+      axis.text.x = ggplot2::element_text(size = 8.7),
+      axis.line.y = ggplot2::element_blank(),
+      legend.position = "bottom",
+      legend.justification = "center",
+      legend.text = ggplot2::element_text(size = 7.7),
+      legend.key.width = grid::unit(0.38, "cm"),
+      legend.spacing.x = grid::unit(0.08, "cm"),
+      plot.margin = ggplot2::margin(14, 3, 0, 3)
+    )
+
+  top_numeric_table <- top_forest_data %>%
+    dplyr::select(
+      Metabolite_plot,
+      Effect_CI_label,
+      P_label_top,
+      FDR_label_top,
+      P_interaction
+    ) %>%
+    tidyr::pivot_longer(
+      cols = c(
+        Effect_CI_label,
+        P_label_top,
+        FDR_label_top
+      ),
+      names_to = "Column",
+      values_to = "Display_value"
+    ) %>%
+    dplyr::mutate(
+      Column = factor(
+        Column,
+        levels = c(
+          "Effect_CI_label",
+          "P_label_top",
+          "FDR_label_top"
+        ),
+        labels = c(
+          "beta (95% CI)",
+          "P interaction",
+          "FDR"
+        )
+      ),
+      Text_status = dplyr::if_else(
+        P_interaction < 0.05,
+        "Significant",
+        "Not significant"
+      )
+    )
+
+  top_table_panel <- ggplot2::ggplot(
+    top_numeric_table,
+    ggplot2::aes(
+      x = Column,
+      y = Metabolite_plot,
+      label = Display_value
+    )
+  ) +
+    ggplot2::geom_text(
+      ggplot2::aes(
+        color = Text_status,
+        fontface = ifelse(
+          Text_status == "Significant" &
+            as.character(Column) != "beta (95% CI)",
+          "bold",
+          "plain"
+        )
+      ),
+      size = 2.85
+    ) +
+    ggplot2::scale_color_manual(
+      values = c(
+        "Significant" = "#C73E1D",
+        "Not significant" = "#4F5963"
+      ),
+      guide = "none"
+    ) +
+    ggplot2::scale_x_discrete(
+      position = "top",
+      drop = FALSE,
+      expand = ggplot2::expansion(add = c(0.38, 0.38))
+    ) +
+    ggplot2::scale_y_discrete(
+      limits = top_forest_levels,
+      drop = FALSE,
+      expand = ggplot2::expansion(add = c(0.35, 0.35))
+    ) +
+    ggplot2::theme_void(base_family = "sans") +
+    ggplot2::theme(
+      axis.text.x = ggplot2::element_text(
+        face = "bold",
+        size = 9.2,
+        color = "#18232D",
+        margin = ggplot2::margin(b = 8)
+      ),
+      plot.margin = ggplot2::margin(14, 3, 0, 0)
+    )
+
+  top_journal_forest <- (
+    top_label_panel |
+      top_forest_panel |
+      top_table_panel
+  ) +
+    patchwork::plot_layout(
+      widths = c(2.35, 2.35, 2.05),
+      guides = "keep"
+    ) +
+    patchwork::plot_annotation(
+      title = "longitudinal changes",
+      subtitle = paste0(
+        "Linear mixed-effects model ",
+        "95% confidence intervals"
+      ),
+      theme = ggplot2::theme(
+        plot.title = ggplot2::element_text(
+          face = "bold",
+          size = 18,
+          hjust = 0.5,
+          color = "#18232D",
+          margin = ggplot2::margin(b = 4)
+        ),
+        plot.subtitle = ggplot2::element_text(
+          size = 10.5,
+          hjust = 0.5,
+          color = "#56616B",
+          margin = ggplot2::margin(b = 8)
+        ),
+        plot.caption = ggplot2::element_text(
+          size = 8.5,
+          hjust = 1,
+          color = "#56616B",
+          margin = ggplot2::margin(t = 8)
+        ),
+        plot.margin = ggplot2::margin(10, 12, 8, 12)
+      )
+    )
+
+  print(top_journal_forest)
+
+  top_forest_height <- max(
+    9.0,
+    0.27 * nrow(top_forest_data) + 3.4
+  )
+
+  save_selected_plot(
+    top_journal_forest,
+    "Figure_1",
+    width = 15.2,
+    height = top_forest_height
+  )
+
+  save_selected_plot(
+    top_journal_forest,
+    file.path(
+      "Publication_figures",
+      "Figure_1"
+    ),
+    width = 15.2,
+    height = top_forest_height
+  )
+
+  openxlsx::write.xlsx(
+    top_forest_data,
+    file = file.path(
+      publication_dir,
+      "Figure_1_top_journal_forest_source_data.xlsx"
+    ),
+    rowNames = FALSE,
+    overwrite = TRUE
+  )
+
+  three_forest_data <- publication_results %>%
+    dplyr::filter(
+      is.finite(Beta_NC_change),
+      is.finite(SE_NC_change),
+      is.finite(Beta_SMG_change),
+      is.finite(SE_SMG_change),
+      is.finite(Beta_interaction),
+      is.finite(SE_interaction),
+      is.finite(P_interaction)
+    ) %>%
+    dplyr::mutate(
+
+      CI_lower_NC = Beta_NC_change - 1.96 * SE_NC_change,
+      CI_upper_NC = Beta_NC_change + 1.96 * SE_NC_change,
+
+      CI_lower_SMG = Beta_SMG_change - 1.96 * SE_SMG_change,
+      CI_upper_SMG = Beta_SMG_change + 1.96 * SE_SMG_change,
+
+      CI_lower_interaction_plot =
+        Beta_interaction - 1.96 * SE_interaction,
+      CI_upper_interaction_plot =
+        Beta_interaction + 1.96 * SE_interaction,
+
+      Interaction_status = dplyr::case_when(
+        P_interaction < 0.05 & Beta_interaction > 0 ~
+          "Semaglutide-favoured",
+        P_interaction < 0.05 & Beta_interaction < 0 ~
+          "NC-favoured",
+        TRUE ~ "Not significant"
+      ),
+
+      P_label_three = dplyr::case_when(
+        P_interaction < 0.001 ~ "P < 0.001",
+        TRUE ~ paste0("P = ", sprintf("%.3f", P_interaction))
+      ),
+
+      P_font = ifelse(
+        P_interaction < 0.05,
+        "bold",
+        "plain"
+      ),
+
+      P_text_color = ifelse(
+        P_interaction < 0.05,
+        "Significant",
+        "Not significant"
+      )
+    ) %>%
+    dplyr::arrange(
+      Category,
+      dplyr::desc(Beta_SMG_change),
+      Metabolite_name
+    ) %>%
+    dplyr::mutate(
+      Three_forest_order = dplyr::row_number(),
+      Metabolite_plot_three = factor(
+        Metabolite_name,
+        levels = rev(Metabolite_name)
+      )
+    )
+
+  three_forest_levels <- levels(
+    three_forest_data$Metabolite_plot_three
+  )
+
+  three_group_colors <- c(
+    "NC" = "#000000FF",
+    "Semaglutide" = "#000000FF"
+  )
+
+  three_interaction_colors <- c(
+    "NC-favoured" = "#2F6B9AFF",
+    "Not significant" = "#A9B0B7FF",
+    "Semaglutide-favoured" = "#D94732FF"
+  )
+
+  three_interaction_fills <- c(
+    "NC-favoured" = "#2F6B9AFF",
+    "Not significant" = "#F7F8F9FF",
+    "Semaglutide-favoured" = "#D94732FF"
+  )
+
+  three_category_colors <- c(
+    "Bile acids" = "#4DBBD5FF",
+    "Energy metabolism intermediates" = "#00A087FF",
+    "Amino acid derivatives" ="#E64B35FF",
+    "Other metabolites" =  "#3C5488FF"
+  )
+
+  get_symmetric_axis <- function(lower, upper) {
+    current_limit <- positive_limit(abs(c(lower, upper)))
+
+    current_limit <- current_limit * 1.10
+
+    list(
+      limit = current_limit,
+      breaks = pretty(
+        c(-current_limit, current_limit),
+        n = 4
+      )
+    )
+  }
+
+  axis_NC <- get_symmetric_axis(
+    three_forest_data$CI_lower_NC,
+    three_forest_data$CI_upper_NC
+  )
+
+  axis_SMG <- get_symmetric_axis(
+    three_forest_data$CI_lower_SMG,
+    three_forest_data$CI_upper_SMG
+  )
+
+  axis_interaction <- get_symmetric_axis(
+    three_forest_data$CI_lower_interaction_plot,
+    three_forest_data$CI_upper_interaction_plot
+  )
+
+  three_label_panel <- ggplot2::ggplot(
+    three_forest_data,
+    ggplot2::aes(y = Metabolite_plot_three)
+  ) +
+    ggplot2::geom_tile(
+      ggplot2::aes(
+        x = 0,
+        fill = Category
+      ),
+      width = 0.04,
+      height = 0.86,
+      color = "white",
+      linewidth = 0.25
+    ) +
+    ggplot2::geom_text(
+      ggplot2::aes(
+        x = 0.14,
+        label = Metabolite_name
+      ),
+      hjust = 0,
+      size = 3.0,
+      color = "#1D2832"
+    ) +
+    ggplot2::scale_fill_manual(
+      values = three_category_colors,
+      drop = FALSE,
+      name = "Metabolite class"
+    ) +
+    ggplot2::scale_x_continuous(
+      limits = c(-0.10, 1.62),
+      expand = c(0, 0)
+    ) +
+    ggplot2::scale_y_discrete(
+      limits = three_forest_levels,
+      drop = FALSE,
+      expand = ggplot2::expansion(add = c(0.34, 0.34))
+    ) +
+    ggplot2::coord_cartesian(clip = "off") +
+    ggplot2::labs(title = "Metabolite") +
+    ggplot2::theme_void(base_family = "sans") +
+    ggplot2::theme(
+      plot.title = ggplot2::element_text(
+        face = "bold",
+        size = 10.5,
+        hjust = 0,
+        color = "#1D2832",
+        margin = ggplot2::margin(b = 8)
+      ),
+      legend.position = "bottom",
+      legend.justification = "left",
+      legend.title = ggplot2::element_text(
+        face = "bold",
+        size = 8.4
+      ),
+      legend.text = ggplot2::element_text(size = 7.6),
+      legend.key.height = grid::unit(0.34, "cm"),
+      legend.key.width = grid::unit(0.34, "cm"),
+      plot.margin = ggplot2::margin(14, 3, 0, 4)
+    )
+
+  three_forest_theme <- ggplot2::theme_classic(
+    base_family = "sans",
+    base_size = 10
+  ) +
+    ggplot2::theme(
+      axis.text.y = ggplot2::element_blank(),
+      axis.ticks.y = ggplot2::element_blank(),
+      axis.line.y = ggplot2::element_blank(),
+      axis.title.x = ggplot2::element_text(
+        face = "bold",
+        size = 8.8,
+        margin = ggplot2::margin(t = 6)
+      ),
+      axis.text.x = ggplot2::element_text(
+        size = 8.2,
+        color = "#414B55"
+      ),
+      plot.title = ggplot2::element_text(
+        face = "bold",
+        size = 10.4,
+        hjust = 0.5,
+        color = "#1D2832",
+        lineheight = 0.95,
+        margin = ggplot2::margin(b = 8)
+      ),
+      plot.margin = ggplot2::margin(14, 3, 0, 3)
+    )
+
+  three_diamond_size <- 2.6
+  three_diamond_stroke <- 0.35
+  three_ci_linewidth <- 0.30
+  three_reference_linewidth <- 0.35
+
+  three_NC_panel <- ggplot2::ggplot(
+    three_forest_data,
+    ggplot2::aes(
+      x = Beta_NC_change,
+      y = Metabolite_plot_three
+    )
+  ) +
+    ggplot2::geom_vline(
+      xintercept = 0,
+      linetype = "dashed",
+      linewidth = three_reference_linewidth,
+      color = "#A7AFB7"
+    ) +
+    ggplot2::geom_segment(
+      ggplot2::aes(
+        x = CI_lower_NC,
+        xend = CI_upper_NC,
+        y = Metabolite_plot_three,
+        yend = Metabolite_plot_three
+      ),
+      linewidth = three_ci_linewidth,
+      color = three_group_colors["NC"]
+    ) +
+    ggplot2::geom_point(
+      shape = 23,
+      size = three_diamond_size,
+      stroke = three_diamond_stroke,
+      color = three_group_colors["NC"],
+      fill = three_group_colors["NC"]
+    ) +
+    ggplot2::scale_x_continuous(
+      limits = c(-axis_NC$limit, axis_NC$limit),
+      breaks = axis_NC$breaks,
+      expand = ggplot2::expansion(mult = c(0.02, 0.02))
+    ) +
+    ggplot2::scale_y_discrete(
+      limits = three_forest_levels,
+      drop = FALSE,
+      expand = ggplot2::expansion(add = c(0.34, 0.34))
+    ) +
+    ggplot2::labs(
+      title = "NC change\nWeek 8 - Baseline",
+
+      x = "Change in log2 intensity",
+      y = NULL
+    ) +
+    three_forest_theme
+
+  three_SMG_panel <- ggplot2::ggplot(
+    three_forest_data,
+    ggplot2::aes(
+      x = Beta_SMG_change,
+      y = Metabolite_plot_three
+    )
+  ) +
+    ggplot2::geom_vline(
+      xintercept = 0,
+      linetype = "dashed",
+      linewidth = three_reference_linewidth,
+      color = "#A7AFB7"
+    ) +
+    ggplot2::geom_segment(
+      ggplot2::aes(
+        x = CI_lower_SMG,
+        xend = CI_upper_SMG,
+        y = Metabolite_plot_three,
+        yend = Metabolite_plot_three
+      ),
+      linewidth = three_ci_linewidth,
+      color = three_group_colors["Semaglutide"]
+    ) +
+    ggplot2::geom_point(
+      shape = 23,
+      size = three_diamond_size,
+      stroke = three_diamond_stroke,
+      color = three_group_colors["Semaglutide"],
+      fill = three_group_colors["Semaglutide"]
+    ) +
+    ggplot2::scale_x_continuous(
+      limits = c(-axis_SMG$limit, axis_SMG$limit),
+      breaks = axis_SMG$breaks,
+      expand = ggplot2::expansion(mult = c(0.02, 0.02))
+    ) +
+    ggplot2::scale_y_discrete(
+      limits = three_forest_levels,
+      drop = FALSE,
+      expand = ggplot2::expansion(add = c(0.34, 0.34))
+    ) +
+    ggplot2::labs(
+      title = "Semaglutide change\nWeek 8 - Baseline",
+
+      x = "Change in log2 intensity",
+      y = NULL
+    ) +
+    three_forest_theme
+
+  three_interaction_panel <- ggplot2::ggplot(
+    three_forest_data,
+    ggplot2::aes(
+      x = Beta_interaction,
+      y = Metabolite_plot_three
+    )
+  ) +
+    ggplot2::geom_vline(
+      xintercept = 0,
+      linetype = "dashed",
+      linewidth = three_reference_linewidth,
+      color = "#66717C"
+    ) +
+    ggplot2::geom_segment(
+      ggplot2::aes(
+        x = CI_lower_interaction_plot,
+        xend = CI_upper_interaction_plot,
+        y = Metabolite_plot_three,
+        yend = Metabolite_plot_three,
+        color = Interaction_status
+      ),
+      linewidth = three_ci_linewidth
+    ) +
+    ggplot2::geom_point(
+      ggplot2::aes(
+        color = Interaction_status,
+        fill = Interaction_status
+      ),
+      shape = 23,
+      size = three_diamond_size,
+      stroke = three_diamond_stroke
+    ) +
+    ggplot2::scale_color_manual(
+      values = three_interaction_colors,
+      breaks = c(
+        "NC-favoured",
+        "Not significant",
+        "Semaglutide-favoured"
+      ),
+      name = "Group x Time effect"
+    ) +
+    ggplot2::scale_fill_manual(
+      values = three_interaction_fills,
+      breaks = c(
+        "NC-favoured",
+        "Not significant",
+        "Semaglutide-favoured"
+      ),
+      name = "Group x Time effect"
+    ) +
+    ggplot2::scale_x_continuous(
+      limits = c(
+        -axis_interaction$limit,
+        axis_interaction$limit
+      ),
+      breaks = axis_interaction$breaks,
+      expand = ggplot2::expansion(mult = c(0.02, 0.02))
+    ) +
+    ggplot2::scale_y_discrete(
+      limits = three_forest_levels,
+      drop = FALSE,
+      expand = ggplot2::expansion(add = c(0.34, 0.34))
+    ) +
+    ggplot2::labs(
+      title = "Group x Time effect\nDifference-in-change",
+      x = expression(Interaction~estimate~"(95% CI)"),
+      y = NULL
+    ) +
+    three_forest_theme +
+    ggplot2::theme(
+      legend.position = "bottom",
+      legend.title = ggplot2::element_text(
+        face = "bold",
+        size = 8.2
+      ),
+      legend.text = ggplot2::element_text(size = 7.5),
+      legend.key.width = grid::unit(0.40, "cm"),
+      legend.spacing.x = grid::unit(0.08, "cm")
+    )
+
+  three_P_panel <- ggplot2::ggplot(
+    three_forest_data,
+    ggplot2::aes(y = Metabolite_plot_three)
+  ) +
+    ggplot2::geom_text(
+      ggplot2::aes(
+        x = 0,
+        label = P_label_three,
+        fontface = P_font,
+        color = P_text_color
+      ),
+      hjust = 0,
+      size = 2.95
+    ) +
+    ggplot2::scale_color_manual(
+      values = c(
+        "Significant" = "#B93627",
+        "Not significant" = "#7B858E"
+      ),
+      guide = "none"
+    ) +
+    ggplot2::scale_x_continuous(
+      limits = c(0, 1),
+      expand = c(0, 0)
+    ) +
+    ggplot2::scale_y_discrete(
+      limits = three_forest_levels,
+      drop = FALSE,
+      expand = ggplot2::expansion(add = c(0.34, 0.34))
+    ) +
+    ggplot2::labs(
+      title = "Interaction\nP value"
+    ) +
+    ggplot2::theme_void(base_family = "sans") +
+    ggplot2::theme(
+      plot.title = ggplot2::element_text(
+        face = "bold",
+        size = 10.4,
+        hjust = 0,
+        color = "#1D2832",
+        lineheight = 0.95,
+        margin = ggplot2::margin(b = 8)
+      ),
+      plot.margin = ggplot2::margin(14, 3, 0, 2)
+    )
+
+  three_forest_figure <- (
+    three_label_panel |
+      three_NC_panel |
+      three_SMG_panel |
+      three_interaction_panel |
+      three_P_panel
+  ) +
+    patchwork::plot_layout(
+      widths = c(
+        2.55,
+        1.45,
+        1.45,
+        1.65,
+        0.70
+      ),
+      guides = "keep"
+    ) +
+    patchwork::plot_annotation(
+      title = "Longitudinal changes",
+      subtitle = paste0(
+        "95% CIs. "
+      ),
+      theme = ggplot2::theme(
+        plot.title = ggplot2::element_text(
+          face = "bold",
+          size = 18,
+          hjust = 0,
+          color = "#16212B",
+          margin = ggplot2::margin(b = 4)
+        ),
+        plot.subtitle = ggplot2::element_text(
+          size = 10.2,
+          hjust = 0,
+          color = "#5A6570",
+          margin = ggplot2::margin(b = 10)
+        ),
+        plot.caption = ggplot2::element_text(
+          size = 8.2,
+          hjust = 1,
+          color = "#6B747D",
+          margin = ggplot2::margin(t = 8)
+        ),
+        plot.margin = ggplot2::margin(10, 12, 8, 12)
+      )
+    )
+
+  print(three_forest_figure)
+
+  three_forest_height <- max(
+    6.8,
+    0.18 * nrow(three_forest_data) + 0.8
+  )
+
+  save_selected_plot(
+    three_forest_figure,
+    file.path(
+      "Publication_figures",
+      "Figure_D"
+    ),
+    width = 14.0,
+    height = three_forest_height
+  )
+
+  openxlsx::write.xlsx(
+    three_forest_data,
+    file = file.path(
+      publication_dir,
+      "Figure_D.xlsx"
+    ),
+    rowNames = FALSE,
+    overwrite = TRUE
+  )
+
+  dual_output_dir <- file.path(
+    selected_output_dir,
+    "Dual_label_results"
+  )
+
+  ion_output_dir <- file.path(
+    dual_output_dir,
+    "Ion_ID_version"
+  )
+
+  name_output_dir <- file.path(
+    dual_output_dir,
+    "Metabolite_name_version"
+  )
+
+  dir.create(
+    ion_output_dir,
+    recursive = TRUE,
+    showWarnings = FALSE
+  )
+
+  dir.create(
+    name_output_dir,
+    recursive = TRUE,
+    showWarnings = FALSE
+  )
+
+  metabolite_dictionary <- data.frame(
+    Metabolite_ID = names(metabolite_name_map),
+    Metabolite_name = unname(metabolite_name_map),
+    stringsAsFactors = FALSE
+  ) %>%
+    dplyr::mutate(
+      Category = dplyr::if_else(
+        Metabolite_ID %in% names(metabolite_category_map),
+        unname(metabolite_category_map[Metabolite_ID]),
+        "Other metabolites"
+      )
+    )
+
+  ion_result_table <- selected_results %>%
+    dplyr::left_join(
+      metabolite_dictionary,
+      by = c("Metabolite" = "Metabolite_ID")
+    ) %>%
+    dplyr::rename(
+      Metabolite_ID = Metabolite
+    ) %>%
+    dplyr::relocate(
+      Metabolite_ID,
+      Metabolite_name,
+      Category
+    )
+
+  name_result_table <- ion_result_table %>%
+    dplyr::relocate(
+      Metabolite_name,
+      Metabolite_ID,
+      Category
+    )
+
+  make_top_forest_by_label <- function(
+      label_mode = c("Ion_ID", "Metabolite_name"),
+      output_folder) {
+
+    label_mode <- match.arg(label_mode)
+
+    current_data <- top_forest_data %>%
+      dplyr::mutate(
+        Display_label = .data[[c(Ion_ID = "Metabolite", Metabolite_name = "Metabolite_name")[[label_mode]]]],
+        Display_label = factor(
+          Display_label,
+          levels = rev(unique(Display_label))
+        )
+      )
+
+    current_levels <- levels(current_data$Display_label)
+
+    label_title <- ifelse(
+      label_mode == "Ion_ID",
+      "Ion ID",
+      "Metabolite"
+    )
+
+    figure_title <- ifelse(
+      label_mode == "Ion_ID",
+      "Treatment-specific",
+      "metabolites"
+    )
+
+    panel_label <- ggplot2::ggplot(
+      current_data,
+      ggplot2::aes(y = Display_label)
+    ) +
+      ggplot2::geom_tile(
+        ggplot2::aes(x = 0, fill = Category),
+        width = 0.04,
+        height = 0.86,
+        color = "white",
+        linewidth = 0.25
+      ) +
+      ggplot2::geom_text(
+        ggplot2::aes(
+          x = 0.13,
+          label = Display_label,
+          fontface = ifelse(
+            P_interaction < 0.05,
+            "bold",
+            "plain"
+          )
+        ),
+        hjust = 0,
+        size = 3.05,
+        color = "#18232D"
+      ) +
+      ggplot2::scale_fill_manual(
+        values = category_colors_publication,
+        drop = FALSE,
+        name = "Metabolite class"
+      ) +
+      ggplot2::scale_x_continuous(
+        limits = c(-0.10, 1.60),
+        expand = c(0, 0)
+      ) +
+      ggplot2::scale_y_discrete(
+        limits = current_levels,
+        drop = FALSE,
+        expand = ggplot2::expansion(add = c(0.35, 0.35))
+      ) +
+      ggplot2::coord_cartesian(clip = "off") +
+      ggplot2::labs(title = label_title) +
+      ggplot2::theme_void(base_family = "sans") +
+      ggplot2::theme(
+        plot.title = ggplot2::element_text(
+          face = "bold",
+          size = 10.5,
+          hjust = 0,
+          color = "#18232D",
+          margin = ggplot2::margin(b = 8)
+        ),
+        legend.position = "bottom",
+        legend.justification = "left",
+        legend.title = ggplot2::element_text(
+          face = "bold",
+          size = 8.7
+        ),
+        legend.text = ggplot2::element_text(size = 7.8),
+        legend.key.height = grid::unit(0.36, "cm"),
+        legend.key.width = grid::unit(0.36, "cm"),
+        plot.margin = ggplot2::margin(14, 4, 0, 4)
+      )
+
+    panel_forest <- ggplot2::ggplot(
+      current_data,
+      ggplot2::aes(
+        x = Beta_interaction,
+        y = Display_label
+      )
+    ) +
+      ggplot2::geom_vline(
+        xintercept = 0,
+        linetype = "dashed",
+        linewidth = 0.55,
+        color = "#7F8993"
+      ) +
+      ggplot2::geom_errorbar(
+        data = current_data %>%
+          dplyr::filter(Forest_status == "Not significant"),
+        ggplot2::aes(
+          xmin = CI_lower_interaction,
+          xmax = CI_upper_interaction
+        ),
+        orientation = "y", width = 0,
+        linewidth = 0.72,
+        color = "#A8B0B7"
+      ) +
+      ggplot2::geom_errorbar(
+        data = current_data %>%
+          dplyr::filter(Forest_status != "Not significant"),
+        ggplot2::aes(
+          xmin = CI_lower_interaction,
+          xmax = CI_upper_interaction,
+          color = Forest_status
+        ),
+        orientation = "y", width = 0,
+        linewidth = 0.88
+      ) +
+      ggplot2::geom_point(
+        ggplot2::aes(
+          color = Forest_status,
+          fill = Forest_status
+        ),
+        shape = 23,
+        size = 3.15,
+        stroke = 0.75
+      ) +
+      ggplot2::scale_color_manual(
+        values = top_forest_colors,
+        breaks = names(top_forest_colors),
+        name = NULL
+      ) +
+      ggplot2::scale_fill_manual(
+        values = top_forest_fills,
+        breaks = names(top_forest_fills),
+        name = NULL
+      ) +
+      ggplot2::scale_x_continuous(
+        limits = c(-forest_ci_limit, forest_ci_limit),
+        breaks = forest_axis_breaks,
+        expand = ggplot2::expansion(mult = c(0.02, 0.02))
+      ) +
+      ggplot2::scale_y_discrete(
+        limits = current_levels,
+        drop = FALSE,
+        expand = ggplot2::expansion(add = c(0.35, 0.35))
+      ) +
+      ggplot2::labs(
+        title = "Group x time effect",
+        x = expression(
+          beta[interaction]~"(Semaglutide change - NC change)"
+        ),
+        y = NULL
+      ) +
+      ggplot2::theme_classic(base_size = 10.5) +
+      ggplot2::theme(
+        plot.title = ggplot2::element_text(
+          face = "bold",
+          size = 10.5,
+          hjust = 0.5,
+          color = "#18232D",
+          margin = ggplot2::margin(b = 8)
+        ),
+        axis.text.y = ggplot2::element_blank(),
+        axis.ticks.y = ggplot2::element_blank(),
+        axis.title.x = ggplot2::element_text(
+          face = "bold",
+          size = 9.5,
+          margin = ggplot2::margin(t = 7)
+        ),
+        axis.text.x = ggplot2::element_text(size = 8.7),
+        axis.line.y = ggplot2::element_blank(),
+        legend.position = "bottom",
+        legend.justification = "center",
+        legend.text = ggplot2::element_text(size = 7.7),
+        legend.key.width = grid::unit(0.38, "cm"),
+        plot.margin = ggplot2::margin(14, 3, 0, 3)
+      )
+
+    current_table_long <- current_data %>%
+      dplyr::select(
+        Display_label,
+        Effect_CI_label,
+        P_label_top,
+        FDR_label_top,
+        P_interaction
+      ) %>%
+      tidyr::pivot_longer(
+        cols = c(
+          Effect_CI_label,
+          P_label_top,
+          FDR_label_top
+        ),
+        names_to = "Column",
+        values_to = "Display_value"
+      ) %>%
+      dplyr::mutate(
+        Column = factor(
+          Column,
+          levels = c(
+            "Effect_CI_label",
+            "P_label_top",
+            "FDR_label_top"
+          ),
+          labels = c(
+            "beta (95% CI)",
+            "P interaction",
+            "FDR"
+          )
+        ),
+        Text_status = dplyr::if_else(
+          P_interaction < 0.05,
+          "Significant",
+          "Not significant"
+        )
+      )
+
+    panel_table <- ggplot2::ggplot(
+      current_table_long,
+      ggplot2::aes(
+        x = Column,
+        y = Display_label,
+        label = Display_value
+      )
+    ) +
+      ggplot2::geom_text(
+        ggplot2::aes(
+          color = Text_status,
+          fontface = ifelse(
+            Text_status == "Significant" &
+              as.character(Column) != "beta (95% CI)",
+            "bold",
+            "plain"
+          )
+        ),
+        size = 2.85
+      ) +
+      ggplot2::scale_color_manual(
+        values = c(
+          "Significant" = "#C73E1D",
+          "Not significant" = "#4F5963"
+        ),
+        guide = "none"
+      ) +
+      ggplot2::scale_x_discrete(
+        position = "top",
+        drop = FALSE,
+        expand = ggplot2::expansion(add = c(0.38, 0.38))
+      ) +
+      ggplot2::scale_y_discrete(
+        limits = current_levels,
+        drop = FALSE,
+        expand = ggplot2::expansion(add = c(0.35, 0.35))
+      ) +
+      ggplot2::theme_void(base_family = "sans") +
+      ggplot2::theme(
+        axis.text.x = ggplot2::element_text(
+          face = "bold",
+          size = 9.2,
+          color = "#18232D",
+          margin = ggplot2::margin(b = 8)
+        ),
+        plot.margin = ggplot2::margin(14, 3, 0, 0)
+      )
+
+    final_plot <- (
+      panel_label |
+        panel_forest |
+        panel_table
+    ) +
+      patchwork::plot_layout(
+        widths = c(2.35, 2.35, 2.05),
+        guides = "keep"
+      ) +
+      patchwork::plot_annotation(
+        title = figure_title,
+        caption = paste0(
+          "Positive estimates (or smaller decrease) ",
+          "in the Semaglutide group"
+        ),
+        theme = ggplot2::theme(
+          plot.title = ggplot2::element_text(
+            face = "bold",
+            size = 18,
+            hjust = 0.5,
+            color = "#18232D"
+          ),
+          plot.subtitle = ggplot2::element_text(
+            size = 10.5,
+            hjust = 0.5,
+            color = "#56616B"
+          ),
+          plot.caption = ggplot2::element_text(
+            size = 8.5,
+            hjust = 1,
+            color = "#56616B",
+            margin = ggplot2::margin(t = 8)
+          )
+        )
+      )
+
+    current_height <- max(
+      9.0,
+      0.27 * nrow(current_data) + 3.4
+    )
+
+    ggplot2::ggsave(
+      filename = file.path(
+        output_folder,
+        "Figure_1.png"
+      ),
+      plot = final_plot,
+      width = 15.2,
+      height = current_height,
+      units = "in",
+      dpi = 600,
+      bg = "white",
+      limitsize = FALSE
+    )
+
+    ggplot2::ggsave(
+      filename = file.path(
+        output_folder,
+        "Figure_1.pdf"
+      ),
+      plot = final_plot,
+      width = 15.2,
+      height = current_height,
+      units = "in",
+      bg = "white",
+      limitsize = FALSE
+    )
+
+    return(final_plot)
+  }
+
+  forest_ion_ID <- make_top_forest_by_label(
+    label_mode = "Ion_ID",
+    output_folder = ion_output_dir
+  )
+
+  forest_metabolite_name <- make_top_forest_by_label(
+    label_mode = "Metabolite_name",
+    output_folder = name_output_dir
+  )
+
+  openxlsx::write.xlsx(
+    list(
+      LMM_results_Ion_ID = ion_result_table,
+      ID_name_dictionary = metabolite_dictionary,
+      Group_summary = selected_group_summary,
+      Individual_changes = selected_individual_changes
+    ),
+    file = file.path(
+      ion_output_dir,
+      "candidates_results_Ion_ID.xlsx"
+    ),
+    rowNames = FALSE,
+    overwrite = TRUE
+  )
+
+  openxlsx::write.xlsx(
+    list(
+      LMM_results_names = name_result_table,
+      ID_name_dictionary = metabolite_dictionary,
+      Group_summary = selected_group_summary %>%
+        dplyr::left_join(
+          metabolite_dictionary,
+          by = c("Metabolite" = "Metabolite_ID")
+        ) %>%
+        dplyr::relocate(
+          Metabolite_name,
+          Metabolite
+        ),
+      Individual_changes = selected_individual_changes %>%
+        dplyr::left_join(
+          metabolite_dictionary,
+          by = c("Metabolite" = "Metabolite_ID")
+        ) %>%
+        dplyr::relocate(
+          Metabolite_name,
+          Metabolite
+        )
+    ),
+    file = file.path(
+      name_output_dir,
+      "Metabolite_names.xlsx"
+    ),
+    rowNames = FALSE,
+    overwrite = TRUE
+  )
+}
