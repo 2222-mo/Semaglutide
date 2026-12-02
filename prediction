@@ -1,0 +1,347 @@
+library(dplyr)
+library(ggplot2)
+
+input_file <- "prediction_data.xlsx"
+output_dir <- "prediction_results"
+seed <- 2020L
+repeats <- 10L
+outer_folds <- 5L
+
+params <- list(
+  objective = "binary", learning_rate = 0.05, num_leaves = 3L,
+  min_data_in_leaf = 5L, feature_fraction = 0.8, bagging_fraction = 0.8,
+  bagging_freq = 1L, lambda_l1 = 0.1, lambda_l2 = 0.1, verbosity = -1L,
+  deterministic = TRUE, force_col_wise = TRUE, num_threads = 1L, seed = seed
+)
+
+dir.create(output_dir, recursive = TRUE, showWarnings = FALSE)
+out <- function(name) file.path(output_dir, name)
+outcomes <- readxl::read_excel(input_file, sheet = 1L)
+abundance <- readxl::read_excel(input_file, sheet = 2L)
+joined <- inner_join(
+  mutate(outcomes, jun_id = trimws(as.character(jun_id))),
+  mutate(abundance, jun_id = trimws(as.character(jun_id))),
+  by = "jun_id", relationship = "one-to-one", na_matches = "never"
+)
+taxa <- grep("k__Bacteria", names(joined), value = TRUE)
+labels <- make.unique(gsub("[- ]", "_", sub(".*s__", "", taxa)))
+names(joined)[match(taxa, names(joined))] <- labels
+
+data <- joined %>%
+  select(jun_id, effect, any_of(c("age", "sex")), all_of(labels)) %>%
+  mutate(effect = match(trimws(as.character(effect)), c("0", "1")) - 1L) %>%
+  filter(!is.na(jun_id), nzchar(jun_id), !is.na(effect)) %>%
+  arrange(jun_id)
+
+x <- as.matrix(mutate(select(data, all_of(labels)), across(everything(), ~ as.numeric(as.character(.x)))))
+x[!is.finite(x) | x < 0] <- 0
+y <- data$effect
+
+fit_transform <- function(train, test) {
+  minimum <- apply(train, 2L, function(z) min(c(z[z > 0], Inf)))
+  offset <- minimum / 2
+  offset[!is.finite(offset)] <- 1
+  transform <- function(m) log(sweep(m, 2L, offset, "+"))
+  a <- transform(train)
+  b <- transform(test)
+  center <- colMeans(a)
+  list(train = sweep(a, 2L, center, "-"), test = sweep(b, 2L, center, "-"))
+}
+
+feature_summary <- function(m, response) {
+  tibble(
+    Feature = colnames(m),
+    Difference = colMeans(m[response == 1L, , drop = FALSE]) -
+      colMeans(m[response == 0L, , drop = FALSE]),
+    P_value = vapply(seq_len(ncol(m)), function(i) {
+      p <- tryCatch(stats::wilcox.test(m[, i] ~ response, exact = FALSE)$p.value,
+                    error = function(e) NA_real_)
+      replace(p, !is.finite(p), 1)
+    }, numeric(1))
+  ) %>%
+    mutate(FDR = p.adjust(P_value, method = "BH"), Candidate = P_value < 0.05 & abs(Difference) > 0.5)
+}
+
+rank_features <- function(m, response) {
+  screening <- feature_summary(m, response) %>%
+    arrange(desc(Candidate), P_value, desc(abs(Difference)), Feature)
+  v <- screening$Feature
+  k <- min(3L, table(response))
+  for (j in seq_len(as.integer(length(v) >= 2L && k >= 3L))) {
+    f <- make_folds(response, k)
+    v <- tryCatch({
+      fit <- glmnet::cv.glmnet(
+        m[, v, drop = FALSE], response, family = "binomial", alpha = 0.5,
+        foldid = f, type.measure = "deviance"
+      )
+      b <- abs(as.matrix(stats::coef(fit, s = "lambda.min"))[-1L, 1L])
+      screening$Feature[order(!screening$Candidate, -b, seq_along(v))]
+    }, error = function(e) v)
+  }
+  v
+}
+
+make_folds <- function(response, k) {
+  f <- integer(length(response))
+  for (idx in split(seq_along(response), response)) {
+    f[idx[sample.int(length(idx))]] <- rep(seq_len(k), length.out = length(idx))
+  }
+  f
+}
+
+fit_lgb <- function(m, response) {
+  lightgbm::lgb.train(params = params, data = lightgbm::lgb.Dataset(m, label = response), nrounds = 200L)
+}
+
+sizes <- seq_len(min(40L, ncol(x)))
+model_sizes <- c(setNames(sizes, paste0("Top", sizes)), All = ncol(x))
+k <- min(outer_folds, table(y))
+cv_results <- lapply(seq_len(repeats), function(repetition) {
+  set.seed(seed + repetition - 1L)
+  fold <- make_folds(y, k)
+  score <- matrix(NA_real_, nrow(x), length(model_sizes), dimnames = list(NULL, names(model_sizes)))
+  rankings <- vector("list", k)
+  for (i in seq_len(k)) {
+    test <- which(fold == i)
+    train <- which(fold != i)
+    m <- fit_transform(x[train, , drop = FALSE], x[test, , drop = FALSE])
+    ranked <- rank_features(m$train, y[train])
+    rankings[[i]] <- tibble(Repeat = repetition, Fold = i, Feature = ranked, Rank = seq_along(ranked))
+    for (model in names(model_sizes)) {
+      selected <- head(ranked, model_sizes[[model]])
+      fit <- fit_lgb(m$train[, selected, drop = FALSE], y[train])
+      score[test, model] <- predict(fit, m$test[, selected, drop = FALSE])
+    }
+  }
+  list(scores = score, folds = fold, rankings = bind_rows(rankings))
+})
+
+predictions <- lapply(cv_results, function(result) result$scores)
+roc_curves <- lapply(predictions, function(score) {
+  setNames(lapply(colnames(score), function(model) {
+    pROC::roc(y, score[, model], levels = c(0, 1), direction = "<", quiet = TRUE)
+  }), colnames(score))
+})
+
+repeated_auc <- bind_rows(lapply(seq_along(roc_curves), function(i) {
+  tibble(Repeat = i, Model = names(model_sizes),
+         AUC = vapply(roc_curves[[i]], function(z) as.numeric(pROC::auc(z)), numeric(1)))
+}))
+
+auc_summary <- repeated_auc %>%
+  group_by(Model) %>%
+  summarise(Mean_AUC = mean(AUC), SD_AUC = sd(AUC), .groups = "drop") %>%
+  mutate(Features = unname(model_sizes[Model])) %>%
+  arrange(Features, Model)
+
+curve_data <- bind_rows(lapply(intersect(c("All",  "Top10", "Top20", "Top30", "Top40"), names(model_sizes)), function(model) {
+  r <- roc_curves[[1L]][[model]]
+  tibble(Model = model, FPR = 1 - r$specificities, Sensitivity = r$sensitivities)
+}))
+
+roc_plot <- ggplot(curve_data, aes(FPR, Sensitivity, colour = Model)) +
+  geom_abline(linetype = "dashed", colour = "grey65") +
+  geom_path(linewidth = 0.9) + coord_equal() +
+  labs(title = "Out-of-fold ROC curves", subtitle = "First prespecified cross-validation repeat",
+       x = "False positive rate", y = "Sensitivity") + theme_classic()
+
+full <- fit_transform(x, x)$train
+screen <- feature_summary(full, y)
+set.seed(seed)
+selected <- head(rank_features(full, y), 10L)
+exploratory_fit <- fit_lgb(full[, selected, drop = FALSE], y)
+shap <- shapviz::shapviz(exploratory_fit, X_pred = full[, selected, drop = FALSE])
+shap_table <- tibble(Feature = colnames(shap$S), Mean_abs_SHAP = colMeans(abs(shap$S))) %>%
+  arrange(desc(Mean_abs_SHAP))
+
+association <- bind_rows(lapply(selected, function(feature) {
+  model_data <- data.frame(Outcome = y, Value = full[, feature], select(data, any_of(c("age", "sex"))))
+  terms <- list(Unadjusted = "Value", Adjusted = c("Value", intersect(c("age", "sex"), names(model_data))))
+  bind_rows(lapply(names(terms), function(model) {
+    result <- tryCatch({
+      fit <- glm(reformulate(terms[[model]], response = "Outcome"), data = model_data, family = binomial())
+      summary(fit)$coefficients["Value", c(1L, 2L, 4L)]
+    }, error = function(e) rep(NA_real_, 3L))
+    tibble(Feature = feature, Model = model, OR = exp(result[1L]),
+           Lower = exp(result[1L] - 1.96 * result[2L]),
+           Upper = exp(result[1L] + 1.96 * result[2L]), P_value = result[3L])
+  }))
+}))
+
+forest <- ggplot(filter(association, is.finite(Upper), Lower > 0), aes(OR, Feature, colour = Model)) +
+  geom_vline(xintercept = 1, linetype = "dashed") +
+  geom_pointrange(aes(xmin = Lower, xmax = Upper), orientation = "y",
+                  position = position_dodge(width = 0.55)) +
+  scale_x_log10() + labs(title = "associations",
+                        x = "Odds ratio", y = NULL) + theme_classic()
+
+volcano <- ggplot(screen, aes(Difference, -log10(pmax(P_value, .Machine$double.xmin)), colour = Candidate)) +
+  geom_point(alpha = 0.75) + geom_vline(xintercept = c(-0.5, 0.5), linetype = "dashed") +
+  geom_hline(yintercept = -log10(0.05), linetype = "dashed") +
+  labs(title = "screening", x = "Difference", y = "-log10(P)") +
+  theme_classic()
+
+reference_auc <- repeated_auc %>%
+  filter(Model == "All") %>%
+  transmute(Repeat, Reference_AUC = AUC)
+
+paired_auc <- repeated_auc %>%
+  left_join(reference_auc, by = "Repeat") %>%
+  mutate(
+    Features = unname(model_sizes[Model]),
+    Difference_vs_all = AUC - Reference_AUC
+  )
+
+performance <- bind_rows(lapply(seq_along(cv_results), function(i) {
+  score <- cv_results[[i]]$scores
+  base_rate <- vapply(cv_results[[i]]$folds, function(f) mean(y[cv_results[[i]]$folds != f]), numeric(1))
+  tibble(
+    Repeat = i,
+    Model = colnames(score),
+    Brier = colMeans((score - y)^2),
+    Reference_Brier = mean((base_rate - y)^2)
+  )
+})) %>%
+  mutate(Brier_difference = Brier - Reference_Brier)
+
+performance_summary <- paired_auc %>%
+  left_join(performance, by = c("Repeat", "Model")) %>%
+  group_by(Model, Features) %>%
+  summarise(
+    Repeats = n(),
+    Mean_AUC = mean(AUC),
+    SD_AUC = sd(AUC),
+    Min_AUC = min(AUC),
+    Max_AUC = max(AUC),
+    Mean_AUC_difference_vs_all = mean(Difference_vs_all),
+    Mean_Brier = mean(Brier),
+    Mean_Brier_difference_vs_baseline = mean(Brier_difference),
+    .groups = "drop"
+  ) %>%
+  arrange(Features, Model)
+
+all_rankings <- bind_rows(lapply(cv_results, function(result) result$rankings))
+selection_stability <- all_rankings %>%
+  group_by(Feature) %>%
+  summarise(
+    Folds = n(),
+    Mean_rank = mean(Rank),
+    Median_rank = median(Rank),
+    Top10_count = sum(Rank <= 10L),
+    Top20_count = sum(Rank <= 20L),
+    Top10_percent = 100 * mean(Rank <= 10L),
+    .groups = "drop"
+  ) %>%
+  arrange(desc(Top10_percent), Mean_rank)
+
+fold_samples <- bind_rows(lapply(seq_along(cv_results), function(i) {
+  tibble(Repeat = i, Row = seq_along(y), Outcome = y, Fold = cv_results[[i]]$folds)
+}))
+
+fold_balance <- fold_samples %>%
+  count(Repeat, Fold, Outcome, name = "Test_N") %>%
+  arrange(Repeat, Fold, Outcome)
+
+oof_scores <- bind_rows(lapply(seq_along(cv_results), function(i) {
+  result <- cv_results[[i]]
+  bind_cols(
+    tibble(Repeat = i, Row = seq_along(y), Outcome = y, Fold = result$folds),
+    as.data.frame(result$scores)
+  )
+}))
+
+feature_metadata <- tibble(Input_column = taxa, Feature = labels)
+sample_summary <- tibble(
+  Item = c("Rows in sheet 1", "Rows in sheet 2", "Matched rows", "Analysis rows",
+           "Outcome 0", "Outcome 1", "Taxonomic features", "Outer folds",
+           "Cross-validation repeats", "Initial seed"),
+  Value = c(nrow(outcomes), nrow(abundance), nrow(joined), length(y),
+            sum(y == 0L), sum(y == 1L), ncol(x), k, repeats, seed)
+)
+
+feature_count_plot <- ggplot(filter(performance_summary, Model != "All"), aes(Features, Mean_AUC)) +
+  geom_hline(yintercept = performance_summary$Mean_AUC[performance_summary$Model == "All"],
+             linetype = "dashed", colour = "grey45") +
+  geom_errorbar(aes(ymin = pmax(0, Mean_AUC - SD_AUC),
+                    ymax = pmin(1, Mean_AUC + SD_AUC)),
+                width = 0.24, colour = "#8095A5", na.rm = TRUE) +
+  geom_line(colour = "#354F67", linewidth = 0.65) +
+  geom_point(colour = "#354F67", size = 1.8) +
+  scale_x_continuous(breaks = c(1, 5, 10, 20, 30, 40)) +
+  labs(title = "Discrimination",
+       subtitle = "all-feature model",
+       x = "Number of features", y = "AUC") +
+  theme_classic()
+
+stability_plot <- ggplot(slice_head(selection_stability, n = 20),
+                         aes(Top10_percent, reorder(Feature, Top10_percent))) +
+  geom_col(width = 0.68, fill = "#4C827D") +
+  scale_x_continuous(limits = c(0, 100)) +
+  labs(title = "stability",
+       x = "folds", y = NULL) +
+  theme_classic()
+
+score_data <- oof_scores %>%
+  filter(Repeat == 1L) %>%
+  select(Outcome, any_of(c("All", "Top10"))) %>%
+  tidyr::pivot_longer(cols = -Outcome, names_to = "Model", values_to = "Score") %>%
+  mutate(Outcome = factor(Outcome, levels = c(0, 1)))
+
+score_plot <- ggplot(score_data, aes(Outcome, Score, fill = Outcome)) +
+  geom_boxplot(width = 0.5, outlier.shape = NA) +
+  geom_point(position = position_jitter(width = 0.12, height = 0, seed = seed),
+             size = 1.5, alpha = 0.6) +
+  facet_wrap(~ Model) +
+  scale_fill_manual(values = c("0" = "#74A6BD", "1" = "#D88271")) +
+  labs(title = "outcome",
+       subtitle = "repeat",
+       x = "Observed outcome", y = "Predicted probability") +
+  theme_classic() + theme(legend.position = "none")
+
+abundance_data <- as.data.frame(full[, selected, drop = FALSE]) %>%
+  mutate(Outcome = factor(y, levels = c(0, 1))) %>%
+  tidyr::pivot_longer(cols = -Outcome, names_to = "Feature", values_to = "Abundance") %>%
+  mutate(Feature = factor(Feature, levels = selected))
+
+abundance_plot <- ggplot(abundance_data, aes(Outcome, Abundance, fill = Outcome)) +
+  geom_boxplot(width = 0.62) +
+  facet_wrap(~ Feature, scales = "free_y", ncol = 3) +
+  scale_fill_manual(values = c("0" = "#74A6BD", "1" = "#D88271")) +
+  labs(title = "Selected feature abundance", subtitle = "analysis",
+       x = "Observed outcome", y = "Centered log abundance") +
+  theme_classic() +
+  theme(legend.position = "none", strip.text = element_text(face = "italic"))
+
+report <- list(
+  Sample_summary = sample_summary,
+  Feature_metadata = feature_metadata,
+  AUC_summary = auc_summary,
+  Performance_summary = performance_summary,
+  Performance_by_repeat = left_join(paired_auc, performance, by = c("Repeat", "Model")),
+  Fold_balance = fold_balance,
+  OOF_predictions = oof_scores,
+  ROC_coordinates = curve_data,
+  Feature_screening = screen,
+  Feature_stability = selection_stability,
+  SHAP_importance = shap_table,
+  Feature_associations = association
+)
+
+openxlsx::write.xlsx(report, out("results.xlsx"), overwrite = TRUE)
+
+plots <- list(
+  roc_curves = roc_plot,
+  auc_by_feature_count = feature_count_plot,
+  feature_selection_stability = stability_plot,
+  oof_score_distribution = score_plot,
+  feature_screening = volcano,
+  selected_abundance = abundance_plot,
+  exploratory_forest = forest,
+  exploratory_shap = shapviz::sv_importance(shap, kind = "beeswarm")
+)
+
+pdf_device <- list(grDevices::pdf, grDevices::cairo_pdf)[[1L + capabilities("cairo")]]
+for (name in names(plots)) {
+  ggsave(out(paste0(name, ".pdf")), plots[[name]], device = pdf_device,
+         width = 9, height = 6.5, units = "in")
+}
