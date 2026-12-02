@@ -1,0 +1,1125 @@
+options(stringsAsFactors = FALSE)
+
+library(readxl)
+library(dplyr)
+library(tidyr)
+library(rmcorr)
+library(ggplot2)
+library(openxlsx)
+
+gut_file <- "microbiome_abundance.tsv"
+gut_metadata_file <- "microbiome_metadata.csv"
+metabolite_file <- "metabolite_abundance.xlsx"
+metabolite_sheet <- 1L
+annotation_file <- "feature_annotations.xlsx"
+output_dir <- "rmcorr_overall_results"
+
+dir.create(output_dir, recursive = TRUE, showWarnings = FALSE)
+
+gut_annotation <- readxl::read_excel(annotation_file, sheet = "Microbes")
+selected_gut <- unique(sub("^s__", "", trimws(as.character(gut_annotation$Microbe))))
+selected_gut <- selected_gut[!is.na(selected_gut) & nzchar(selected_gut)]
+
+metabolite_name_table <- readxl::read_excel(annotation_file, sheet = "Metabolites") %>%
+  dplyr::mutate(
+    Metabolite = trimws(as.character(Metabolite)),
+    Metabolite_name = dplyr::coalesce(dplyr::na_if(trimws(as.character(Metabolite_name)), ""), Metabolite),
+    Category = dplyr::coalesce(dplyr::na_if(trimws(as.character(Category)), ""), "Other metabolites")
+  ) %>%
+  dplyr::filter(!is.na(Metabolite), nzchar(Metabolite)) %>%
+  dplyr::distinct(Metabolite, .keep_all = TRUE) %>%
+  dplyr::mutate(Metabolite_order = dplyr::row_number(), Metabolite_name = make.unique(Metabolite_name))
+
+selected_metabolites <- metabolite_name_table$Metabolite
+
+plot_limit <- function(x, fallback) {
+  x <- abs(x[is.finite(x) & x != 0])
+  max(c(x, fallback[length(x) == 0L]))
+}
+
+gut_raw <- read.delim(
+  gut_file,
+  header = TRUE,
+  row.names = 1,
+  check.names = FALSE,
+  stringsAsFactors = FALSE
+)
+
+for (id_row in which(rownames(gut_raw) == "ID2")) {
+  colnames(gut_raw) <- trimws(as.character(unlist(gut_raw[id_row, , drop = FALSE])))
+}
+gut_raw <- gut_raw[rownames(gut_raw) != "ID2", , drop = FALSE]
+
+gut_raw[] <- lapply(
+  gut_raw,
+  function(x) suppressWarnings(as.numeric(x))
+)
+
+gut_matrix <- as.matrix(gut_raw)
+
+gut_sample_matrix <- t(gut_matrix)
+
+gut_sample_matrix[gut_sample_matrix < 0] <- NA
+
+gut_sqrt_matrix <- sqrt(gut_sample_matrix)
+
+gut_sqrt <- as.data.frame(
+  gut_sqrt_matrix,
+  check.names = FALSE
+)
+
+gut_sqrt$SampleID <- rownames(gut_sqrt)
+
+gut_found <- intersect(
+  selected_gut,
+  colnames(gut_sqrt)
+)
+
+gut_missing <- setdiff(
+  selected_gut,
+  colnames(gut_sqrt)
+)
+
+gut_selected <- gut_sqrt %>%
+  dplyr::select(
+    SampleID,
+    dplyr::all_of(gut_found)
+  )
+
+gut_metadata <- read.csv(
+  gut_metadata_file,
+  check.names = FALSE,
+  stringsAsFactors = FALSE
+)
+
+names(gut_metadata) <- trimws(names(gut_metadata))
+
+gut_metadata <- gut_metadata %>%
+  dplyr::mutate(
+    SampleID = trimws(as.character(gutID)),
+    group = trimws(as.character(group)),
+    Participant = sub("_[0-9]+$", "", SampleID),
+    Arm = dplyr::case_when(
+      group %in% c("0", "3", "4") ~ "SMG",
+      group %in% c("5", "7") ~ "NC",
+      TRUE ~ NA_character_
+    ),
+    Time = dplyr::case_when(
+      group %in% c("0", "5") ~ "Baseline",
+      group == "3" ~ "Week4",
+      group %in% c("4", "7") ~ "Week8",
+      TRUE ~ NA_character_
+    )
+  ) %>%
+  dplyr::filter(
+    !is.na(Arm),
+    !is.na(Time)
+  ) %>%
+  dplyr::select(
+    SampleID,
+    Participant,
+    Arm,
+    Time
+  )
+
+gut_data <- gut_metadata %>%
+  dplyr::inner_join(
+    gut_selected,
+    by = "SampleID"
+  )
+
+met_raw <- readxl::read_excel(
+  metabolite_file,
+  sheet = metabolite_sheet
+)
+
+names(met_raw) <- trimws(names(met_raw))
+
+met_found <- intersect(
+  selected_metabolites,
+  names(met_raw)
+)
+
+met_missing <- setdiff(
+  selected_metabolites,
+  names(met_raw)
+)
+
+met_data <- met_raw %>%
+  dplyr::mutate(
+    SampleID = trimws(as.character(SampleID)),
+    group = sub("^.*_([0-9]+)$", "\\1", SampleID),
+    Participant = sub("_[0-9]+$", "", SampleID),
+    Arm = dplyr::case_when(
+      group %in% c("0", "4", "8") ~ "SMG",
+      group %in% c("5", "6", "7") ~ "NC",
+      TRUE ~ NA_character_
+    ),
+    Time = dplyr::case_when(
+      group %in% c("0", "5") ~ "Baseline",
+      group %in% c("4", "6") ~ "Week4",
+      group %in% c("8", "7") ~ "Week8",
+      TRUE ~ NA_character_
+    )
+  ) %>%
+  dplyr::filter(
+    !is.na(Arm),
+    !is.na(Time)
+  ) %>%
+  dplyr::select(
+    SampleID,
+    Participant,
+    Arm,
+    Time,
+    dplyr::all_of(met_found)
+  )
+
+met_data <- met_data %>%
+  dplyr::mutate(
+    dplyr::across(
+      dplyr::all_of(met_found),
+      ~ suppressWarnings(as.numeric(.x))
+    )
+  )
+
+rank_normal_transform <- function(x) {
+
+  x <- suppressWarnings(as.numeric(x))
+  valid <- is.finite(x)
+  result <- rep(NA_real_, length(x))
+
+  for (transform_index in seq_len(as.integer(sum(valid) >= 3L))) {
+    current_rank <- rank(
+      x[valid],
+      ties.method = "average"
+    )
+
+    result[valid] <- stats::qnorm(
+      (current_rank - 0.5) / sum(valid)
+    )
+  }
+
+  result
+}
+
+combined_data <- gut_data %>%
+  dplyr::inner_join(
+    met_data,
+    by = c("SampleID", "Participant", "Arm", "Time")
+  )
+
+gut_sample_information <- gut_data %>%
+  dplyr::distinct(SampleID, Participant, Arm, Time)
+
+metabolite_sample_information <- met_data %>%
+  dplyr::distinct(SampleID, Participant, Arm, Time)
+
+gut_only_samples <- gut_sample_information %>%
+  dplyr::anti_join(
+    metabolite_sample_information,
+    by = c("SampleID", "Participant", "Arm", "Time")
+  )
+
+metabolite_only_samples <- metabolite_sample_information %>%
+  dplyr::anti_join(
+    gut_sample_information,
+    by = c("SampleID", "Participant", "Arm", "Time")
+  )
+
+sample_matching_summary <- data.frame(
+  Item = c(
+    "Gut samples after metadata matching",
+    "Metabolite samples at available study time points",
+    "Samples shared by gut and metabolite data",
+    "Gut-only samples",
+    "Metabolite-only samples"
+  ),
+  N = c(
+    nrow(gut_sample_information),
+    nrow(metabolite_sample_information),
+    nrow(combined_data),
+    nrow(gut_only_samples),
+    nrow(metabolite_only_samples)
+  )
+)
+
+print(sample_matching_summary)
+
+duplicate_check <- combined_data %>%
+  dplyr::count(
+    Participant,
+    Arm,
+    Time,
+    name = "Row_N"
+  ) %>%
+  dplyr::filter(Row_N > 1)
+
+utils::write.csv(duplicate_check, file.path(output_dir, "duplicate_visits.csv"), row.names = FALSE)
+combined_data <- dplyr::anti_join(combined_data, duplicate_check, by = c("Participant", "Arm", "Time"))
+
+paired_subject_table <- combined_data %>%
+  dplyr::group_by(
+    Participant,
+    Arm
+  ) %>%
+  dplyr::summarise(
+    Baseline_available = any(Time == "Baseline"),
+    Week4_available = any(Time == "Week4"),
+    Week8_available = any(Time == "Week8"),
+    Time_N = dplyr::n_distinct(Time),
+    .groups = "drop"
+  ) %>%
+  dplyr::mutate(
+    Included_in_rmcorr =
+      Baseline_available &
+      (Week4_available | Week8_available) &
+      Time_N >= 2
+  )
+
+paired_subjects <- paired_subject_table %>%
+  dplyr::filter(Included_in_rmcorr) %>%
+  dplyr::pull(Participant)
+
+rmcorr_data <- combined_data %>%
+  dplyr::filter(
+    Participant %in% paired_subjects
+  ) %>%
+  dplyr::mutate(
+    Participant = factor(Participant),
+    Arm = factor(Arm, levels = c("NC", "SMG")),
+    Time = factor(Time, levels = c("Baseline", "Week4", "Week8"))
+  ) %>%
+  dplyr::arrange(
+    Arm,
+    Participant,
+    Time
+  ) %>%
+  dplyr::mutate(
+    dplyr::across(
+      dplyr::all_of(met_found),
+      rank_normal_transform
+    )
+  )
+
+run_one_rmcorr <- function(data, gut_name, metabolite_name, cohort_name) {
+
+  current_data <- data
+
+  pair_data <- data.frame(
+    Participant = current_data$Participant,
+    Microbe_value = suppressWarnings(
+      as.numeric(current_data[[gut_name]])
+    ),
+    Metabolite_value = suppressWarnings(
+      as.numeric(current_data[[metabolite_name]])
+    )
+  ) %>%
+    dplyr::filter(
+      is.finite(Microbe_value),
+      is.finite(Metabolite_value)
+    ) %>%
+    dplyr::group_by(Participant) %>%
+    dplyr::filter(dplyr::n() >= 2) %>%
+    dplyr::ungroup() %>%
+    dplyr::mutate(
+      Participant = droplevels(factor(Participant))
+    )
+
+  subject_n <- dplyr::n_distinct(pair_data$Participant)
+  observation_n <- nrow(pair_data)
+
+  eligible <- subject_n >= 3L &&
+    isTRUE(stats::sd(pair_data$Microbe_value) > 0) &&
+    isTRUE(stats::sd(pair_data$Metabolite_value) > 0)
+
+  fit <- list(r = NA_real_, CI = c(NA_real_, NA_real_), df = NA_real_, p = NA_real_)
+  for (fit_index in seq_len(as.integer(eligible))) {
+    fit <- tryCatch(
+      rmcorr::rmcorr(
+        participant = Participant, measure1 = Microbe_value,
+        measure2 = Metabolite_value, dataset = pair_data, CI.level = 0.95
+      ),
+      error = function(e) fit
+    )
+  }
+
+  ci_value <- as.numeric(fit$CI)
+
+  data.frame(
+    Cohort = cohort_name,
+    Microbe = gut_name,
+    Metabolite = metabolite_name,
+    Subject_N = subject_n,
+    Observation_N = observation_n,
+    r_rm = as.numeric(fit$r),
+    CI_low = ci_value[1],
+    CI_high = ci_value[2],
+    df = as.numeric(fit$df),
+    P_value = as.numeric(fit$p),
+    stringsAsFactors = FALSE
+  )
+}
+
+rmcorr_results_list <- list()
+result_number <- 1
+
+for (current_cohort in "Overall") {
+
+  for (current_gut in gut_found) {
+
+    for (current_metabolite in met_found) {
+
+      rmcorr_results_list[[result_number]] <- run_one_rmcorr(
+        data = rmcorr_data,
+        gut_name = current_gut,
+        metabolite_name = current_metabolite,
+        cohort_name = current_cohort
+      )
+
+      result_number <- result_number + 1
+    }
+  }
+}
+
+rmcorr_results <- dplyr::bind_rows(
+  rmcorr_results_list
+) %>%
+  dplyr::group_by(Cohort) %>%
+  dplyr::mutate(
+    FDR = stats::p.adjust(
+      P_value,
+      method = "BH"
+    ),
+    Direction = dplyr::case_when(
+      r_rm > 0 ~ "Positive",
+      r_rm < 0 ~ "Negative",
+      TRUE ~ NA_character_
+    ),
+    P_significant = ifelse(
+      !is.na(P_value) & P_value < 0.05,
+      "Yes",
+      "No"
+    ),
+    FDR_significant = ifelse(
+      !is.na(FDR) & FDR < 0.05,
+      "Yes",
+      "No"
+    )
+  ) %>%
+  dplyr::ungroup() %>%
+  dplyr::mutate(
+    Microbe_label = paste0("s__", Microbe)
+  ) %>%
+  dplyr::arrange(
+    factor(Cohort, levels = c("Overall", "SMG", "NC")),
+    P_value
+  )
+
+overall_results <- rmcorr_results %>%
+  dplyr::filter(Cohort == "Overall")
+
+raw_p_significant <- rmcorr_results %>%
+  dplyr::filter(
+    !is.na(P_value),
+    P_value < 0.05
+  )
+
+fdr_significant <- rmcorr_results %>%
+  dplyr::filter(
+    !is.na(FDR),
+    FDR < 0.05
+  )
+
+network_edges <- rmcorr_results %>%
+  dplyr::filter(
+    !is.na(P_value),
+    P_value < 0.05,
+    abs(r_rm) >= 0.30
+  ) %>%
+  dplyr::select(
+    Cohort,
+    Microbe = Microbe_label,
+    Metabolite,
+    r_rm,
+    P_value,
+    FDR,
+    Direction,
+    Subject_N
+  )
+
+analysis_summary <- rmcorr_results %>%
+  dplyr::group_by(Cohort) %>%
+  dplyr::summarise(
+    Tested_pairs = sum(!is.na(P_value)),
+    Raw_P_lt_0_05 = sum(P_value < 0.05, na.rm = TRUE),
+    FDR_lt_0_05 = sum(FDR < 0.05, na.rm = TRUE),
+    Positive_pairs = sum(r_rm > 0, na.rm = TRUE),
+    Negative_pairs = sum(r_rm < 0, na.rm = TRUE),
+    .groups = "drop"
+  )
+
+feature_matching <- data.frame(
+  Type = c(
+    rep("Gut", length(selected_gut)),
+    rep("Metabolite", length(selected_metabolites))
+  ),
+  Feature = c(
+    paste0("s__", selected_gut),
+    selected_metabolites
+  ),
+  Found = c(
+    selected_gut %in% gut_found,
+    selected_metabolites %in% met_found
+  ),
+  stringsAsFactors = FALSE
+)
+
+plot_heatmap <- function(result_data, cohort_name) {
+
+  plot_data <- result_data %>%
+    dplyr::filter(Cohort == cohort_name) %>%
+    dplyr::mutate(
+      Microbe_label = factor(
+        Microbe_label,
+        levels = rev(selected_gut_original)
+      ),
+      Metabolite = factor(
+        Metabolite,
+        levels = selected_metabolites
+      ),
+      Significance = dplyr::case_when(
+        !is.na(FDR) & FDR < 0.05 ~ "**",
+        !is.na(P_value) & P_value < 0.05 ~ "*",
+        TRUE ~ ""
+      )
+    )
+
+  color_limit <- plot_limit(abs(plot_data$r_rm), 0.1)
+
+  ggplot2::ggplot(
+    plot_data,
+    ggplot2::aes(
+      x = Metabolite,
+      y = Microbe_label,
+      fill = r_rm
+    )
+  ) +
+    ggplot2::geom_tile(
+      color = "white",
+      linewidth = 0.55
+    ) +
+    ggplot2::geom_text(
+      ggplot2::aes(label = Significance),
+      size = 4.1,
+      fontface = "bold",
+      color = "#20262E"
+    ) +
+    ggplot2::scale_fill_gradient2(
+      low = "#2166AC",
+      mid = "white",
+      high = "#B2182B",
+      midpoint = 0,
+      limits = c(-color_limit, color_limit),
+      breaks = seq(-color_limit, color_limit, length.out = 5),
+      name = expression(r[rm])
+    ) +
+    ggplot2::labs(
+      title = paste0(
+        "Repeated-measures correlations: ",
+        cohort_name
+      ),
+      x = "Metabolite",
+      y = "Gut microbial species"
+    ) +
+    ggplot2::theme_classic(base_size = 11) +
+    ggplot2::theme(
+      plot.title = ggplot2::element_text(
+        face = "bold",
+        size = 16
+      ),
+      plot.subtitle = ggplot2::element_text(
+        size = 10,
+        color = "#56616B"
+      ),
+      axis.text.x = ggplot2::element_text(
+        angle = 55,
+        hjust = 1,
+        vjust = 1,
+        size = 9
+      ),
+      axis.text.y = ggplot2::element_text(
+        face = "italic",
+        size = 9
+      ),
+      axis.title = ggplot2::element_text(
+        face = "bold"
+      ),
+      legend.position = "right"
+    )
+}
+
+for (current_cohort in "Overall") {
+
+  current_plot <- plot_heatmap(
+    rmcorr_results,
+    current_cohort
+  )
+
+  ggplot2::ggsave(
+    filename = file.path(
+      output_dir,
+      paste0("Rmcorr_heatmap_", current_cohort, ".png")
+    ),
+    plot = current_plot,
+    width = 13,
+    height = 10,
+    dpi = 600
+  )
+
+  ggplot2::ggsave(
+    filename = file.path(
+      output_dir,
+      paste0("Rmcorr_heatmap_", current_cohort, ".pdf")
+    ),
+    plot = current_plot,
+    width = 13,
+    height = 10
+  )
+}
+
+microbe_name_table <- data.frame(
+  Microbe = selected_gut,
+  Microbe_name = gsub(
+    "_",
+    " ",
+    selected_gut
+  ),
+  stringsAsFactors = FALSE
+)
+
+rmcorr_results_named <- rmcorr_results %>%
+  dplyr::left_join(
+    microbe_name_table,
+    by = "Microbe"
+  ) %>%
+  dplyr::left_join(
+    metabolite_name_table %>%
+      dplyr::select(
+        Metabolite,
+        Metabolite_name
+      ),
+    by = "Metabolite"
+  )
+
+plot_heatmap_names <- function(result_data, cohort_name) {
+
+  microbe_name_order <- microbe_name_table$Microbe_name
+  metabolite_name_order <- metabolite_name_table$Metabolite_name
+
+  plot_data <- result_data %>%
+    dplyr::filter(Cohort == cohort_name) %>%
+    dplyr::mutate(
+      Microbe_name = factor(
+        Microbe_name,
+        levels = rev(microbe_name_order)
+      ),
+      Metabolite_name = factor(
+        Metabolite_name,
+        levels = metabolite_name_order
+      ),
+      Significance = dplyr::case_when(
+        !is.na(FDR) & FDR < 0.05 ~ "**",
+        !is.na(P_value) & P_value < 0.05 ~ "*",
+        TRUE ~ ""
+      )
+    )
+
+  color_limit <- plot_limit(abs(plot_data$r_rm), 0.1)
+
+  ggplot2::ggplot(
+    plot_data,
+    ggplot2::aes(
+      x = Metabolite_name,
+      y = Microbe_name,
+      fill = r_rm
+    )
+  ) +
+    ggplot2::geom_tile(
+      color = "white",
+      linewidth = 0.55
+    ) +
+    ggplot2::geom_text(
+      ggplot2::aes(label = Significance),
+      size = 4.1,
+      fontface = "bold",
+      color = "#20262E"
+    ) +
+    ggplot2::scale_fill_gradient2(
+      low = "#2166AC",
+      mid = "white",
+      high = "#B2182B",
+      midpoint = 0,
+      limits = c(-color_limit, color_limit),
+      breaks = seq(-color_limit, color_limit, length.out = 5),
+      name = expression(r[rm])
+    ) +
+    ggplot2::labs(
+      title = paste0(
+        "Gut microbiota-metabolite correlations: ",
+        cohort_name
+      ),
+      subtitle = paste0(
+        "** FDR < 0.05, * P < 0.05"
+      ),
+      x = "Metabolite",
+      y = "Gut microbial species"
+    ) +
+    ggplot2::theme_classic(base_size = 11) +
+    ggplot2::theme(
+      plot.title = ggplot2::element_text(
+        face = "bold",
+        size = 16
+      ),
+      plot.subtitle = ggplot2::element_text(
+        size = 10,
+        color = "#56616B"
+      ),
+      axis.text.x = ggplot2::element_text(
+        angle = 52,
+        hjust = 1,
+        vjust = 1,
+        size = 9
+      ),
+      axis.text.y = ggplot2::element_text(
+        face = "italic",
+        size = 9
+      ),
+      axis.title = ggplot2::element_text(
+        face = "bold"
+      ),
+      legend.position = "right",
+      plot.margin = ggplot2::margin(
+        10,
+        18,
+        10,
+        10
+      )
+    )
+}
+
+for (current_cohort in "Overall") {
+
+  current_name_plot <- plot_heatmap_names(
+    rmcorr_results_named,
+    current_cohort
+  )
+
+  ggplot2::ggsave(
+    filename = file.path(
+      output_dir,
+      paste0(
+        "Rmcorr_heatmap_standard_names_",
+        current_cohort,
+        ".png"
+      )
+    ),
+    plot = current_name_plot,
+    width = 14.5,
+    height = 10.5,
+    dpi = 600
+  )
+
+  ggplot2::ggsave(
+    filename = file.path(
+      output_dir,
+      paste0(
+        "Rmcorr_heatmap_standard_names_",
+        current_cohort,
+        ".pdf"
+      )
+    ),
+    plot = current_name_plot,
+    width = 14.5,
+    height = 10.5
+  )
+}
+
+metabolite_category_table <- metabolite_name_table %>%
+  dplyr::mutate(
+    Category = factor(
+      replace(Category, !Category %in% c("Bile acids", "Energy metabolism intermediates", "Amino acid derivatives", "Other metabolites"), "Other metabolites"),
+      levels = c(
+        "Bile acids",
+        "Energy metabolism intermediates",
+        "Amino acid derivatives",
+        "Other metabolites"
+      )
+    )
+  ) %>%
+  dplyr::arrange(
+    Category,
+    Metabolite_order
+  )
+
+category_colors <- c(
+  "Bile acids" = "#4DBBD5FF",
+  "Energy metabolism intermediates" = "#00A087FF",
+  "Amino acid derivatives" = "#E64B35FF",
+  "Other metabolites" = "#3C5488FF"
+)
+
+bubble_data <- rmcorr_results_named %>%
+  dplyr::filter(Cohort == "Overall") %>%
+  dplyr::left_join(
+    metabolite_category_table %>%
+      dplyr::select(Metabolite, Category),
+    by = "Metabolite"
+  ) %>%
+  dplyr::mutate(
+    Microbe_name = factor(
+      Microbe_name,
+      levels = rev(microbe_name_table$Microbe_name)
+    ),
+    Metabolite_name = factor(
+      Metabolite_name,
+      levels = metabolite_category_table$Metabolite_name
+    ),
+    Minus_log10_P = -log10(pmax(P_value, 1e-300)),
+    Significance = dplyr::case_when(
+      !is.na(P_value) & P_value < 0.001 ~ "***",
+      !is.na(P_value) & P_value < 0.01 ~ "**",
+      !is.na(P_value) & P_value < 0.05 ~ "*",
+      TRUE ~ ""
+    )
+  )
+
+bubble_color_limit <- plot_limit(abs(bubble_data$r_rm), 0.1)
+
+bubble_size_max <- plot_limit(bubble_data$Minus_log10_P, 1)
+
+bubble_size_breaks <- pretty(
+  c(0, bubble_size_max),
+  n = 4
+)
+
+bubble_size_breaks <- bubble_size_breaks[
+  bubble_size_breaks > 0 &
+    bubble_size_breaks <= bubble_size_max
+]
+
+bubble_size_breaks <- c(bubble_size_breaks, bubble_size_max[length(bubble_size_breaks) == 0L])
+
+metabolite_axis_labels <- metabolite_category_table %>%
+  dplyr::mutate(
+    Label = paste0(
+      "<span style='color:",
+      unname(category_colors[as.character(Category)]),
+      "'>",
+      Metabolite_name,
+      "</span>"
+    )
+  )
+
+metabolite_axis_labels <- stats::setNames(
+  metabolite_axis_labels$Label,
+  metabolite_axis_labels$Metabolite_name
+)
+
+overall_bubble_plot <- ggplot2::ggplot(
+  bubble_data,
+  ggplot2::aes(
+    x = Metabolite_name,
+    y = Microbe_name
+  )
+) +
+  ggplot2::geom_tile(
+    fill = "#F7F7F5",
+    color = "white",
+    linewidth = 0.9
+  ) +
+  ggplot2::geom_point(
+    ggplot2::aes(
+      fill = r_rm,
+      size = Minus_log10_P
+    ),
+    shape = 21,
+    color = "white",
+    stroke = 0.25,
+    alpha = 0.96
+  ) +
+  ggplot2::geom_text(
+    ggplot2::aes(label = Significance),
+    size = 3.1,
+    fontface = "bold",
+    color = "#111111"
+  ) +
+  ggplot2::scale_fill_gradient2(
+    low = "#3E86B5",
+    mid = "#F8F8F5",
+    high = "#D95A48",
+    midpoint = 0,
+    limits = c(-bubble_color_limit, bubble_color_limit),
+    breaks = seq(-bubble_color_limit, bubble_color_limit, length.out = 5),
+    name = expression(r[rm]),
+    guide = ggplot2::guide_colorbar(
+      order = 3,
+      title.position = "top"
+    )
+  ) +
+  ggplot2::scale_size_continuous(
+    range = c(2.2, 9),
+    breaks = bubble_size_breaks,
+    name = expression("Bubble size: "~-log[10](italic(P))),
+    guide = ggplot2::guide_legend(
+      order = 2,
+      title.position = "top",
+      title.hjust = 0,
+      override.aes = list(
+        shape = 21,
+        fill = "white",
+        color = "black",
+        stroke = 0.45,
+        alpha = 1
+      )
+    )
+  ) +
+  ggplot2::scale_x_discrete(
+    labels = metabolite_axis_labels,
+    expand = ggplot2::expansion(add = 0.15)
+  ) +
+  ggplot2::scale_y_discrete(
+    expand = ggplot2::expansion(add = 0.15)
+  ) +
+  ggplot2::labs(
+    x = NULL,
+    y = NULL,
+    caption = paste0(
+      "Bubble size represents ",
+      "* P < 0.05; ** P < 0.01; *** P < 0.001."
+    )
+  ) +
+  ggplot2::theme_bw(base_size = 11) +
+  ggplot2::theme(
+    panel.grid = ggplot2::element_blank(),
+    panel.border = ggplot2::element_rect(
+      color = "#1D1D1D",
+      fill = NA,
+      linewidth = 1.1
+    ),
+    axis.text.x = ggtext::element_markdown(
+      angle = 30,
+      hjust = 1,
+      vjust = 1,
+      size = 9,
+      face = "italic"
+    ),
+    axis.text.y = ggplot2::element_text(
+      face = "italic",
+      size = 10,
+      color = "#111111"
+    ),
+    axis.ticks = ggplot2::element_blank(),
+    legend.position = "right",
+    legend.box = "vertical",
+    legend.title = ggplot2::element_text(
+      face = "bold",
+      size = 10
+    ),
+    legend.text = ggplot2::element_text(size = 9),
+    legend.key.height = grid::unit(0.58, "cm"),
+    legend.key.width = grid::unit(0.58, "cm"),
+    plot.caption = ggplot2::element_text(
+      size = 8.8,
+      color = "#56616B",
+      hjust = 0,
+      margin = ggplot2::margin(t = 8)
+    ),
+    plot.margin = ggplot2::margin(0, 8, 8, 8)
+  )
+
+annotation_data <- metabolite_category_table %>%
+  dplyr::mutate(
+    Metabolite_name = factor(
+      Metabolite_name,
+      levels = metabolite_category_table$Metabolite_name
+    )
+  )
+
+overall_annotation_plot <- ggplot2::ggplot(
+  annotation_data,
+  ggplot2::aes(
+    x = Metabolite_name,
+    y = 1,
+    fill = Category
+  )
+) +
+  ggplot2::geom_tile(height = 0.9) +
+  ggplot2::scale_fill_manual(
+    values = category_colors,
+    name = "Metabolite category",
+    guide = ggplot2::guide_legend(
+      order = 1,
+      title.position = "top"
+    )
+  ) +
+  ggplot2::scale_x_discrete(
+    expand = ggplot2::expansion(add = 0.15)
+  ) +
+  ggplot2::scale_y_continuous(expand = c(0, 0)) +
+  ggplot2::theme_void() +
+  ggplot2::theme(
+    legend.position = "right",
+    plot.margin = ggplot2::margin(8, 8, 0, 8)
+  )
+
+overall_bubble_combined <- patchwork::wrap_plots(
+  overall_annotation_plot,
+  overall_bubble_plot,
+  ncol = 1,
+  heights = c(0.42, 7.5),
+  guides = "collect"
+) +
+  patchwork::plot_annotation(
+    title = "correlations",
+    subtitle = paste0(
+      "Repeated-measures correlation "
+    ),
+    theme = ggplot2::theme(
+      plot.title = ggplot2::element_text(
+        face = "bold",
+        size = 17
+      ),
+      plot.subtitle = ggplot2::element_text(
+        size = 10,
+        color = "#56616B"
+      )
+    )
+  ) &
+  ggplot2::theme(legend.position = "right")
+
+ggplot2::ggsave(
+  filename = file.path(
+    output_dir,
+    "Rmcorr_bubble.pdf"
+  ),
+  plot = overall_bubble_combined,
+  width = 14.0,
+  height =7.0,
+  bg = "white"
+)
+
+correlation_plot_data <- overall_results %>%
+  dplyr::mutate(
+    Minus_log10_P = -log10(
+      pmax(P_value, .Machine$double.xmin)
+    ),
+    Result = dplyr::case_when(
+      !is.na(FDR) & FDR < 0.05 ~ "FDR < 0.05",
+      !is.na(P_value) & P_value < 0.05 ~ "P < 0.05",
+      TRUE ~ "Not significant"
+    )
+  )
+
+correlation_plot <- ggplot2::ggplot(
+  correlation_plot_data,
+  ggplot2::aes(
+    x = r_rm,
+    y = Minus_log10_P,
+    color = Result
+  )
+) +
+  ggplot2::geom_hline(
+    yintercept = -log10(0.05),
+    linetype = "dashed",
+    linewidth = 0.55,
+    color = "#7A838C"
+  ) +
+  ggplot2::geom_vline(
+    xintercept = 0,
+    linewidth = 0.45,
+    color = "#AAB0B6"
+  ) +
+  ggplot2::geom_point(
+    size = 2.6,
+    alpha = 0.82
+  ) +
+  ggplot2::scale_color_manual(
+    values = c(
+      "FDR < 0.05" = "#B2182B",
+      "P < 0.05" = "#E69F00",
+      "Not significant" = "#A7B0BA"
+    )
+  ) +
+  ggplot2::labs(
+    title = "correlations",
+    subtitle = "Overall cohort",
+    x = expression("Repeated-measures correlation (" * r[rm] * ")"),
+    y = expression(-log[10](P)),
+    color = NULL
+  ) +
+  ggplot2::theme_classic(base_size = 12) +
+  ggplot2::theme(
+    plot.title = ggplot2::element_text(
+      face = "bold",
+      size = 16
+    ),
+    legend.position = "top"
+  )
+
+ggplot2::ggsave(
+  filename = file.path(
+    output_dir,
+    "Rmcorr.pdf"
+  ),
+  plot = correlation_plot,
+  width = 7,
+  height = 5
+)
+
+output_list <- list(
+  Analysis_summary = analysis_summary,
+  Overall_results = overall_results,
+  Results_with_names = rmcorr_results_named,
+  Raw_P_lt_0_05 = raw_p_significant,
+  FDR_lt_0_05 = fdr_significant,
+  Network_edges = network_edges,
+  Metabolite_names = metabolite_name_table,
+  Metabolite_categories = metabolite_category_table,
+  Microbe_names = microbe_name_table,
+  Feature_matching = feature_matching,
+  Sample_matching_summary = sample_matching_summary,
+  Gut_only_samples = gut_only_samples,
+  Metabolite_only_samples = metabolite_only_samples,
+  Paired_subjects = paired_subject_table,
+  Data_used = rmcorr_data
+)
+
+openxlsx::write.xlsx(
+  output_list,
+  file = file.path(
+    output_dir,
+    "results.xlsx"
+  ),
+  overwrite = TRUE
+)
+
+
+
+print(analysis_summary)
+
+print(
+  overall_results %>%
+    dplyr::filter(P_value < 0.05) %>%
+    dplyr::arrange(P_value) %>%
+    dplyr::select(
+      Microbe_label,
+      Metabolite,
+      Subject_N,
+      r_rm,
+      CI_low,
+      CI_high,
+      P_value,
+      FDR
+    ) %>%
+    head(20)
+)
