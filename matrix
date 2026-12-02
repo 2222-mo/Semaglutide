@@ -1,0 +1,330 @@
+library(dplyr)
+library(ggplot2)
+library(psych)
+library(reshape2)
+library(patchwork) 
+library(openxlsx) 
+input_file <- "correlation_data.csv"
+annotation_file <- "correlation_variables.csv"
+
+df <- read.csv(input_file, check.names = FALSE)
+annotation <- read.csv(annotation_file, stringsAsFactors = FALSE) %>%
+  mutate(
+    across(c(Variable, Type, Category), ~ trimws(as.character(.x))),
+    Category = coalesce(na_if(Category, ""), "Other")
+  ) %>%
+  filter(Variable %in% names(df)) %>%
+  distinct(Variable, .keep_all = TRUE)
+
+clinical <- filter(annotation, Type == "Clinical")
+bacteria_vars <- filter(annotation, Type == "Gut Microbiota")$Variable
+metabolite_vars <- filter(annotation, Type == "Metabolites")$Variable
+x_vars_final <- c(bacteria_vars, metabolite_vars)
+y_vars_final <- clinical$Variable
+y_vars_ordered <- y_vars_final
+clinical_groups <- split(clinical$Variable, factor(clinical$Category, levels = unique(clinical$Category)))
+clinical_lookup <- setNames(clinical$Category, clinical$Variable)
+pdf_device <- list(grDevices::pdf, grDevices::cairo_pdf)[[1L + capabilities("cairo")]]
+
+calc_cor_simple <- function(data, x_vars, y_vars, method="spearman") {
+    
+    d_x <- data[, x_vars, drop=FALSE]
+    d_y <- data[, y_vars, drop=FALSE]
+    
+    d_x[] <- lapply(d_x, function(x) suppressWarnings(as.numeric(as.character(x))))
+    d_y[] <- lapply(d_y, function(x) suppressWarnings(as.numeric(as.character(x))))
+    
+    res <- corr.test(d_x, d_y, method=method, adjust="none", use="pairwise")
+    
+    r_long <- reshape2::melt(res$r, varnames = c("Var_X", "Var_Y"), value.name = "R")
+    p_long <- reshape2::melt(res$p, varnames = c("Var_X", "Var_Y"), value.name = "P")
+    
+    df_long <- r_long
+    df_long$P <- p_long$P
+    
+    df_long <- df_long[!is.na(df_long$R), ]
+    
+    return(df_long)
+}
+
+res_spearman <- calc_cor_simple(df, x_vars_final, y_vars_final, "spearman")
+
+
+plot_transposed_simple <- function(long_df, output_file, title, 
+                                   font_size_base = 14,
+                                   cell_width = 16, cell_height = 7) {
+
+    colors <- c("#E64B35", "#4DBBD5", "#00A087", "#3C5488", "#F39B7F")
+    my_cols_daily <- setNames(rep_len(colors, length(clinical_groups)), names(clinical_groups))
+
+    my_cols_feat <- c(
+      "Gut Microbiota" = "#9C6ADE",
+      "Metabolites" = "#E3B341"
+    )
+
+    long_df$Clinical_Group <- factor(
+      unname(clinical_lookup[as.character(long_df$Var_Y)]),
+      levels = names(clinical_groups)
+    )
+
+    long_df$Var_Y <- factor(long_df$Var_Y, levels=y_vars_ordered)
+    
+    x_feats <- unique(as.character(long_df$Var_X))
+
+    bacteria_for_plot <- bacteria_vars
+
+    bacs <- bacteria_for_plot[bacteria_for_plot %in% x_feats]
+    mets <- x_feats[!x_feats %in% bacs]
+
+    y_levels <- c(mets, bacs)
+    long_df$Var_X <- factor(long_df$Var_X, levels=y_levels)
+    
+    long_df$Type <- ifelse(long_df$Var_X %in% bacs, "Gut Microbiota", "Metabolites")
+    long_df$Type <- factor(long_df$Type, levels=c("Gut Microbiota", "Metabolites"))
+    
+    long_df$Significance <- cut(long_df$P, breaks = c(-Inf, 0.001, 0.01, 0.05, Inf), labels = c("***", "**", "*", ""))
+    
+    cor_label <- paste(title, "Correlation")
+
+    p_main <- ggplot(long_df, aes(x = Var_Y, y = Var_X)) +
+        geom_point(aes(size = abs(R), fill = R), shape = 21, color = "white") +
+        geom_text(aes(label = Significance), color = "black", size = font_size_base/3.5, vjust = 0.8) +
+        
+        facet_grid(. ~ Clinical_Group, scales = "free_x", space = "free_x") +
+        
+        scale_fill_gradient2(high="#D6604D", mid="white", low="#4393C3", name=cor_label) +
+        scale_size_continuous(range = c(3, 10)) + 
+        
+        scale_x_discrete(position = "top") +
+        
+        theme_minimal(base_size = font_size_base) +
+        theme(
+            axis.text.x = element_text(angle=45, hjust=0, color="black", face="bold"), 
+            axis.text.y = element_blank(),                  
+            axis.title = element_blank(),
+            
+            strip.background = element_blank(),
+            strip.text = element_blank(),
+            
+            panel.border = element_rect(fill=NA, color="grey80"),
+            panel.grid.major = element_line(color="grey95"),
+            plot.margin = margin(l = 0, r = 0)
+        ) +
+        guides(size = "none") 
+
+    p_top <- ggplot(unique(long_df[,c("Var_Y","Clinical_Group")]), aes(x=Var_Y, y=1, fill=Clinical_Group)) +
+        geom_tile() + 
+        facet_grid(.~Clinical_Group, scales="free_x", space="free_x") +
+        scale_fill_manual(values = my_cols_daily, name="Clinical Categories") + 
+        theme_void() + 
+        theme(
+            legend.position="right",
+            legend.text = element_text(size = font_size_base),
+            legend.title = element_text(face="bold", size = font_size_base),
+            strip.text = element_blank(),
+            plot.margin = margin(l = 0, r = 0)
+        )
+        
+    side_data <- unique(long_df[,c("Var_X","Type")])
+    side_data$FontFace <- ifelse(side_data$Type == "Gut Microbiota", "italic", "plain")
+    
+    p_side <- ggplot(side_data, aes(y=Var_X)) + 
+        geom_tile(aes(x=1, fill=Type), width=0.2) + 
+        geom_text(aes(x=0.5, label=Var_X, fontface=FontFace), hjust=1, size=4.2) +
+        
+        scale_fill_manual(values = my_cols_feat, name="Feature Type") + 
+        
+        scale_x_continuous(limits = c(-8, 1.5), expand = c(0,0)) +
+        
+        theme_void() + 
+        theme(
+            legend.position="left", 
+            legend.text = element_text(size = font_size_base),
+            legend.title = element_text(face="bold", size = font_size_base),
+            plot.margin = margin(r = 0)
+        )
+
+    top_row <- (plot_spacer() + p_top + plot_layout(widths=5))
+
+    bottom_row <- (p_side + p_main + plot_layout(widths=5))
+
+    final <- top_row / bottom_row +
+             plot_layout(heights=c(0.5, 12), guides="collect") &
+             theme(legend.position = "right")
+    ggsave(output_file, final, width=cell_width, height=cell_height, device=pdf_device)
+    message(paste("Saved:", output_file))
+}
+
+plot_lower_tri_simple <- function(data, vars, output_file, title_lab) {
+
+    d_sub <- data[, vars, drop=FALSE]
+    d_sub[] <- lapply(d_sub, function(x) suppressWarnings(as.numeric(as.character(x))))
+    
+    res <- corr.test(d_sub, method=tolower(sub(" .*", "", title_lab)), 
+                     adjust="none", use="pairwise")
+    
+    r_long <- reshape2::melt(res$r, varnames=c("Var1", "Var2"), value.name="R")
+    p_long <- reshape2::melt(res$p, varnames=c("Var1", "Var2"), value.name="P")
+    
+    df_plot <- cbind(r_long, P=p_long$P)
+    df_plot <- df_plot[!is.na(df_plot$R), ]
+    
+    df_plot$logP <- -log10(ifelse(df_plot$P == 0, 1e-16, df_plot$P))
+    
+    df_plot$logP <- ifelse(df_plot$logP > 50, 50, df_plot$logP)
+    
+    df_plot$idx1 <- match(df_plot$Var1, vars)
+    df_plot$idx2 <- match(df_plot$Var2, vars)
+    df_plot <- df_plot[df_plot$idx1 >= df_plot$idx2, ]
+
+    df_plot$Diagonal <- df_plot$idx1 == df_plot$idx2
+    df_plot$R[df_plot$Diagonal] <- 1
+    df_plot$P[df_plot$Diagonal] <- NA_real_
+    df_plot$logP[df_plot$Diagonal] <- NA_real_
+    
+    df_plot$Var1 <- factor(df_plot$Var1, levels=rev(vars))
+    df_plot$Var2 <- factor(df_plot$Var2, levels=vars)
+    df_plot$Sig <- cut(df_plot$P, breaks=c(-Inf, 0.001, 0.01, 0.05, Inf), labels=c("***", "**", "*", ""))
+
+    df_off_diagonal <- df_plot[!df_plot$Diagonal, , drop=FALSE]
+    df_diagonal <- df_plot[df_plot$Diagonal, , drop=FALSE]
+    
+    xf <- ifelse(levels(df_plot$Var2) %in% bacteria_vars, "italic", "plain")
+    yf <- ifelse(levels(df_plot$Var1) %in% bacteria_vars, "italic", "plain")
+
+    right_label_data <- data.frame(
+      Var1 = factor(
+        vars,
+        levels = rev(vars)
+      ),
+      Var2 = factor(
+        vars,
+        levels = vars
+      ),
+      Right_label = vars,
+      FontFace = ifelse(
+        vars %in% bacteria_vars,
+        "italic",
+        "plain"
+      ),
+      stringsAsFactors = FALSE
+    )
+
+    p <- ggplot(df_plot, aes(x=Var2, y=Var1)) +
+      geom_tile(
+        color="#D4D8DC",
+        fill="white",
+        width=0.98,
+        height=0.98,
+        linewidth=0.28
+      ) +
+      geom_point(
+        data=df_off_diagonal,
+        aes(size=logP, fill=R),
+        shape=21,
+        color="grey30",
+        stroke=0.35
+      ) +
+      geom_text(
+        data=df_off_diagonal,
+        aes(label=Sig),
+        color="black",
+        size=3.4,
+        vjust=0.72,
+        family="sans"
+      ) +
+      geom_point(
+        data=df_diagonal,
+        aes(fill=R),
+        shape=21,
+        size=6.2,
+        color="white",
+        stroke=0.45
+      ) +
+      geom_text(
+        data = right_label_data,
+        aes(
+          x = Var2,
+          y = Var1,
+          label = Right_label,
+          fontface = FontFace
+        ),
+        inherit.aes = FALSE,
+        nudge_x = 0.68,
+        hjust = 0,
+        size = 3.33,
+        color = "#18232D",
+        family = "sans"
+      ) +
+      scale_fill_gradient2(high="#D6604D", mid="white", low="#4393C3", 
+                           name=title_lab, limits=c(-1,1)) +
+      theme_minimal(base_size=11, base_family="sans") +
+      theme(
+        axis.text.x.top = element_text(
+          angle=55, hjust=0, vjust=0,
+          color="black", face=xf, size=9.5,
+          margin=margin(b=5)
+        ),
+        axis.text.y = element_text(
+          color="black", face=yf, size=9.5,
+          margin=margin(r=4)
+        ),
+        axis.title=element_blank(), 
+        panel.grid=element_blank(),
+        panel.border=element_rect(fill=NA, color="#4C5661", linewidth=0.7),
+        legend.position="right",
+        legend.title=element_text(size=9.5, face="bold"),
+        legend.text=element_text(size=8.8),
+        plot.margin=margin(t=6, r=145, b=6, l=6)
+      ) + 
+      scale_size_continuous(
+        range=c(2.2, 6.2),
+        limits=c(0, 50),
+        breaks=c(2, 10, 20, 30, 40, 50),
+        name="-log10(P)"
+      ) +
+      scale_x_discrete(
+        position="top",
+        expand=expansion(add=c(0.05, 0.70))
+      ) + 
+      coord_fixed(clip="off")
+    
+    ggsave(
+      output_file,
+      p,
+      width=12,
+      height=8.0,
+      units="in",
+      bg="white",
+      device=pdf_device
+    )
+    message(paste("Saved Triangular Plot:", output_file))
+    
+    return(res)
+}
+
+
+plot_transposed_simple(res_spearman, "Correlation.pdf",font_size_base=11, cell_width=14, cell_height=8.5)
+
+
+
+all_feature_vars <- c(bacteria_vars, metabolite_vars)
+res_tri_spearman <- plot_lower_tri_simple(df, all_feature_vars, "Triangular.pdf", "Spearman R")
+
+
+mat_r <- reshape2::dcast(res_spearman, Var_X ~ Var_Y, value.var = "R")
+mat_p <- reshape2::dcast(res_spearman, Var_X ~ Var_Y, value.var = "P")
+openxlsx::write.xlsx(
+  list(Correlation_R = mat_r, P_Value = mat_p),
+  "Matrix.xlsx",
+  overwrite = TRUE
+)
+
+as_feature_table <- function(x) data.frame(Feature = rownames(x), x, check.names = FALSE)
+diag(res_tri_spearman$p) <- NA_real_
+openxlsx::write.xlsx(
+  list(Correlation_R = as_feature_table(res_tri_spearman$r),
+       P_Value = as_feature_table(res_tri_spearman$p)),
+  "Correlation.xlsx",
+  overwrite = TRUE
+)
