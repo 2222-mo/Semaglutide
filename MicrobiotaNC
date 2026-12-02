@@ -1,0 +1,950 @@
+invisible(lapply(c("dplyr", "tidyr", "purrr", "tibble", "ggplot2", "lmerTest",
+                   "scales", "openxlsx", "patchwork"), library, character.only = TRUE))
+abundance_file <- "species_abundance.tsv"
+metadata_file <- "metadata.csv"
+output_dir <- "Input_abundance_heatmap"
+dir.create(output_dir, recursive = TRUE, showWarnings = FALSE)
+
+min_prevalence <- 0.10
+min_mean_relative <- 1e-5
+
+taxa <- read.csv("taxa.csv", colClasses = "character", fileEncoding = "UTF-8-BOM")
+focus_taxa_heatmap <- unique(gsub("[[:space:]]+", "_", sub("^s__", "", trimws(taxa$name))))
+
+metadata_raw <- read.csv(
+  metadata_file,
+  check.names = FALSE,
+  stringsAsFactors = FALSE
+)
+
+names(metadata_raw) <- trimws(names(metadata_raw))
+
+metadata_endpoint <- metadata_raw %>%
+  transmute(
+    SampleID = trimws(as.character(gutID)),
+    group_c = trimws(as.character(group))
+  ) %>%
+  filter(
+    !is.na(SampleID),
+    SampleID != "",
+    group_c %in% c("0", "4", "5", "7")
+  ) %>%
+  mutate(
+    Group = case_when(
+      group_c %in% c("0", "4") ~ "Semaglutide",
+      group_c %in% c("5", "7") ~ "NC"
+    ),
+    Time = case_when(
+      group_c %in% c("0", "5") ~ "Baseline",
+      group_c %in% c("4", "7") ~ "Week 8"
+    ),
+    SubjectID = sub("_[0-9]+$", "", SampleID),
+    Group = factor(Group, levels = c("NC", "Semaglutide")),
+    Time = factor(Time, levels = c("Baseline", "Week 8"))
+  )
+
+cat("\nMetadata endpoint sample numbers:\n")
+print(table(metadata_endpoint$Group, metadata_endpoint$Time))
+
+abundance_raw <- read.delim(
+  abundance_file,
+  header = TRUE,
+  sep = "\t",
+  check.names = FALSE,
+  stringsAsFactors = FALSE,
+  quote = "",
+  comment.char = ""
+)
+
+names(abundance_raw)[1] <- "species"
+abundance_raw$species <- trimws(as.character(abundance_raw$species))
+matched_ids <- metadata_endpoint$SampleID
+
+species_data <- abundance_raw[
+  ,
+  c("species", matched_ids),
+  drop = FALSE
+]
+
+species_data[matched_ids] <- lapply(
+  species_data[matched_ids],
+  function(x) {
+    x <- suppressWarnings(as.numeric(x))
+    x[is.na(x)] <- 0
+    x
+  }
+)
+
+taxon_names <- species_data$species
+
+abund_all <- t(as.matrix(species_data[, matched_ids, drop = FALSE]))
+storage.mode(abund_all) <- "double"
+rownames(abund_all) <- matched_ids
+colnames(abund_all) <- taxon_names
+
+metadata_endpoint <- metadata_endpoint %>%
+  filter(SampleID %in% matched_ids) %>%
+  arrange(match(SampleID, rownames(abund_all)))
+
+abund_all <- abund_all[metadata_endpoint$SampleID, , drop = FALSE]
+
+rel_all <- sweep(
+  abund_all,
+  1,
+  rowSums(abund_all),
+  "/"
+)
+
+meta_pair <- metadata_endpoint %>%
+  group_by(SubjectID, Group) %>%
+  filter(n() == 2L, n_distinct(Time) == 2L) %>%
+  ungroup() %>%
+  droplevels()
+
+abundance_pair <- abund_all[meta_pair$SampleID, , drop = FALSE]
+rel_pair <- rel_all[meta_pair$SampleID, , drop = FALSE]
+
+
+
+prevalence <- colMeans(rel_pair > 0)
+mean_relative <- colMeans(rel_pair)
+
+keep_taxa <- names(prevalence)[
+  prevalence >= min_prevalence &
+    mean_relative >= min_mean_relative
+]
+
+
+fit_one_taxon <- function(taxon_name) {
+
+  model_df <- meta_pair %>%
+    mutate(
+      Abundance = as.numeric(abundance_pair[, taxon_name])
+    )
+
+  fit <- tryCatch(
+    suppressWarnings(
+      lmerTest::lmer(
+        Abundance ~ Group * Time + (1 | SubjectID),
+        data = model_df,
+        REML = FALSE,
+        control = lme4::lmerControl(
+          optimizer = "bobyqa",
+          optCtrl = list(maxfun = 100000)
+        )
+      )
+    ),
+    error = function(e) NULL
+  )
+
+  for (missing_fit in list(NULL)[is.null(fit)]) {
+    return(tibble(
+      Taxon = taxon_name,
+      NC_change = NA_real_,
+      NC_Lower95 = NA_real_,
+      NC_Upper95 = NA_real_,
+      Semaglutide_change = NA_real_,
+      Semaglutide_Lower95 = NA_real_,
+      Semaglutide_Upper95 = NA_real_,
+      Estimate = NA_real_,
+      SE = NA_real_,
+      Lower95 = NA_real_,
+      Upper95 = NA_real_,
+      P_value = NA_real_,
+      Singular = NA
+    ))
+  }
+
+  coef_table <- as.data.frame(summary(fit)$coefficients)
+  time_term <- "TimeWeek 8"
+  interaction_term <- "GroupSemaglutide:TimeWeek 8"
+
+  for (missing_term in setdiff(c(time_term, interaction_term), rownames(coef_table))) {
+    return(tibble(
+      Taxon = taxon_name,
+      NC_change = NA_real_,
+      NC_Lower95 = NA_real_,
+      NC_Upper95 = NA_real_,
+      Semaglutide_change = NA_real_,
+      Semaglutide_Lower95 = NA_real_,
+      Semaglutide_Upper95 = NA_real_,
+      Estimate = NA_real_,
+      SE = NA_real_,
+      Lower95 = NA_real_,
+      Upper95 = NA_real_,
+      P_value = NA_real_,
+      Singular = lme4::isSingular(fit)
+    ))
+  }
+
+  estimate <- coef_table[interaction_term, "Estimate"]
+  se <- coef_table[interaction_term, "Std. Error"]
+
+  nc_change <- coef_table[time_term, "Estimate"]
+  nc_se <- coef_table[time_term, "Std. Error"]
+
+  beta <- lme4::fixef(fit)
+  beta_vcov <- as.matrix(stats::vcov(fit))
+  contrast_vector <- rep(0, length(beta))
+  names(contrast_vector) <- names(beta)
+  contrast_vector[time_term] <- 1
+  contrast_vector[interaction_term] <- 1
+
+  semaglutide_change <- sum(contrast_vector * beta)
+  semaglutide_se <- sqrt(
+    as.numeric(
+      t(contrast_vector) %*% beta_vcov %*% contrast_vector
+    )
+  )
+
+  tibble(
+    Taxon = taxon_name,
+    NC_change = nc_change,
+    NC_Lower95 = nc_change - 1.96 * nc_se,
+    NC_Upper95 = nc_change + 1.96 * nc_se,
+    Semaglutide_change = semaglutide_change,
+    Semaglutide_Lower95 = semaglutide_change - 1.96 * semaglutide_se,
+    Semaglutide_Upper95 = semaglutide_change + 1.96 * semaglutide_se,
+    Estimate = estimate,
+    SE = se,
+    Lower95 = estimate - 1.96 * se,
+    Upper95 = estimate + 1.96 * se,
+    P_value = coef_table[interaction_term, "Pr(>|t|)"],
+    Singular = lme4::isSingular(fit)
+  )
+}
+
+taxon_short_name <- function(x) {
+  as.character(x)
+}
+
+interaction_results <- purrr::map_dfr(
+  keep_taxa,
+  fit_one_taxon
+) %>%
+  filter(!is.na(P_value)) %>%
+  mutate(
+    FDR = p.adjust(P_value, method = "BH"),
+    Taxon_label = taxon_short_name(Taxon),
+    Direction = if_else(
+      Estimate >= 0,
+      "Greater increase in Semaglutide",
+      "Greater increase in NC"
+    )
+  ) %>%
+  arrange(P_value)
+
+abundance_long <- as.data.frame(
+  abundance_pair[, keep_taxa, drop = FALSE],
+  check.names = FALSE
+) %>%
+  tibble::rownames_to_column("SampleID") %>%
+  pivot_longer(
+    cols = -SampleID,
+    names_to = "Taxon",
+    values_to = "Abundance"
+  ) %>%
+  left_join(
+    meta_pair %>%
+      select(SampleID, SubjectID, Group, Time),
+    by = "SampleID"
+  )
+
+abundance_change <- abundance_long %>%
+  select(SubjectID, Group, Time, Taxon, Abundance) %>%
+  pivot_wider(
+    names_from = Time,
+    values_from = Abundance
+  ) %>%
+  filter(!is.na(Baseline), !is.na(`Week 8`)) %>%
+  mutate(
+    Abundance_change = `Week 8` - Baseline
+  )
+
+change_summary <- abundance_change %>%
+  group_by(Taxon, Group) %>%
+  summarise(
+    N = n(),
+    Mean_change = mean(Abundance_change, na.rm = TRUE),
+    SD_change = sd(Abundance_change, na.rm = TRUE),
+    .groups = "drop"
+  ) %>%
+  select(Taxon, Group, Mean_change) %>%
+  pivot_wider(
+    names_from = Group,
+    values_from = Mean_change
+  ) %>%
+  mutate(
+    Difference = Semaglutide - NC
+  )
+
+heatmap_results <- interaction_results %>%
+  left_join(change_summary, by = "Taxon") %>%
+  mutate(
+
+    Difference = Estimate
+  )
+
+extract_genus <- function(x) sub("[_ ].*$", "", x)
+
+heatmap_selected <- interaction_results %>%
+  filter(tolower(Taxon_label) %in% tolower(focus_taxa_heatmap)) %>%
+  mutate(
+    Display_order = match(
+      tolower(Taxon_label),
+      tolower(focus_taxa_heatmap)
+    )
+  ) %>%
+  arrange(Display_order) %>%
+  left_join(change_summary, by = "Taxon") %>%
+  mutate(
+
+    Difference = Estimate,
+    Genus = extract_genus(Taxon_label)
+  )
+
+focus_genus_order <- unique(extract_genus(focus_taxa_heatmap))
+
+heatmap_selected <- heatmap_selected %>%
+  mutate(
+    Genus = factor(Genus, levels = focus_genus_order),
+    Genus_order = match(as.character(Genus), focus_genus_order)
+  ) %>%
+  arrange(
+    Genus_order,
+    desc(Semaglutide),
+    Taxon_label
+  ) %>%
+  mutate(Display_order = dplyr::row_number())
+
+taxon_levels <- rev(heatmap_selected$Taxon_label)
+
+heatmap_long <- heatmap_selected %>%
+  select(
+    Taxon,
+    Taxon_label,
+    Display_order,
+    NC,
+    Semaglutide,
+    Difference,
+    Estimate,
+    Lower95,
+    Upper95,
+    P_value,
+    FDR
+  ) %>%
+  pivot_longer(
+    cols = c(NC, Semaglutide, Difference),
+    names_to = "Heatmap_column",
+    values_to = "Abundance_change"
+  ) %>%
+  mutate(
+    Heatmap_column = factor(
+      Heatmap_column,
+      levels = c("NC", "Semaglutide", "Difference"),
+      labels = c(
+        "NC change\nWeek 8 - Baseline",
+        "Semaglutide change\nWeek 8 - Baseline",
+        "Between-group effect\nDifference in change"
+      )
+    ),
+    Taxon_label = factor(Taxon_label, levels = taxon_levels),
+    Significance = case_when(
+      P_value < 0.001 ~ "***",
+      P_value < 0.01 ~ "**",
+      P_value < 0.05 ~ "*",
+      TRUE ~ ""
+    ),
+    Cell_label = if_else(
+      Heatmap_column == "Between-group effect\nDifference in change",
+      paste0(sprintf("%.2f", Abundance_change), Significance),
+      sprintf("%.2f", Abundance_change)
+    ),
+
+    Color_value = sign(Abundance_change) * sqrt(abs(Abundance_change))
+  )
+
+annotation_df <- heatmap_selected %>%
+  transmute(
+    Taxon_label = factor(Taxon_label, levels = taxon_levels),
+    Species_label = gsub("_", " ", Taxon_label),
+    Genus = as.character(Genus)
+  )
+
+genus_order <- unique(annotation_df$Genus)
+genus_colors <- setNames(scales::hue_pal()(max(1L, length(genus_order)))[seq_along(genus_order)],
+                         genus_order)
+
+scale_limit <- function(x) {
+  values <- abs(x[is.finite(x) & x != 0])
+  max(c(0, values)) + as.numeric(!length(values))
+}
+color_limit_raw <- scale_limit(heatmap_long$Abundance_change)
+
+color_limit <- sqrt(color_limit_raw)
+
+raw_color_breaks <- pretty(
+  c(-color_limit_raw, color_limit_raw),
+  n = 5
+)
+
+raw_color_breaks <- raw_color_breaks[
+  raw_color_breaks >= -color_limit_raw &
+    raw_color_breaks <= color_limit_raw
+]
+
+raw_color_breaks <- sort(unique(c(raw_color_breaks, 0)))
+
+transformed_color_breaks <- sign(raw_color_breaks) *
+  sqrt(abs(raw_color_breaks))
+
+p_annotation <- ggplot(
+  annotation_df,
+  aes(y = Taxon_label)
+) +
+  geom_tile(
+    aes(x = 0, fill = Genus),
+    width = 0.04,
+    height = 0.85,
+    color = "white",
+    linewidth = 0.25
+  ) +
+  geom_text(
+    aes(x = 0.13, label = Species_label),
+    hjust = 0,
+    fontface = "italic",
+    size = 3.20,
+    color = "#111111"
+  ) +
+  labs(title = "Genus") +
+  scale_fill_manual(
+    values = genus_colors,
+    breaks = intersect(focus_genus_order, unique(annotation_df$Genus)),
+    name = "Genus (annotation strip)"
+  ) +
+  scale_x_continuous(
+    limits = c(-0.10, 1.20),
+    expand = c(0, 0)
+  ) +
+  scale_y_discrete(
+    limits = taxon_levels,
+    drop = FALSE,
+    expand = expansion(add = c(0, 0))
+  ) +
+  guides(
+    fill = guide_legend(
+      ncol = 3,
+      byrow = TRUE,
+      title.position = "top",
+      keywidth = grid::unit(0.38, "cm"),
+      keyheight = grid::unit(0.38, "cm")
+    )
+  ) +
+  coord_cartesian(clip = "off") +
+  theme_void(base_family = "sans") +
+  theme(
+    plot.title = element_text(
+      face = "bold",
+      size = 10.5,
+      hjust = 0,
+      margin = margin(b = 8)
+    ),
+    legend.position = "bottom",
+    legend.justification = "left",
+    legend.title = element_text(
+      face = "bold",
+      size = 8.5,
+      hjust = 0
+    ),
+    legend.text = element_text(
+      face = "italic",
+      size = 7.8
+    ),
+    legend.spacing.x = grid::unit(0.10, "cm"),
+    legend.box.margin = margin(8, 0, 0, 0),
+    plot.margin = margin(17, 8, 0, 3)
+  )
+
+p_heatmap <- ggplot(
+  heatmap_long,
+  aes(
+    x = Heatmap_column,
+    y = Taxon_label,
+    fill = Color_value
+  )
+) +
+  geom_tile(
+    color = "white",
+    linewidth = 0.32,
+    width = 0.14,
+    height = 0.85
+  ) +
+  geom_text(
+    aes(label = Cell_label),
+    color = "#111111",
+    size = 3.20,
+    fontface = "plain"
+  ) +
+  scale_fill_gradient2(
+    low = "#3568A8",
+    mid = "#F4F2F0",
+    high = "#D55445",
+    midpoint = 0,
+    limits = c(-color_limit, color_limit),
+    breaks = transformed_color_breaks,
+    labels = sprintf("%.1f", raw_color_breaks),
+    oob = scales::squish,
+    name = "Mean abundance change"
+  ) +
+  scale_x_discrete(
+    position = "top",
+    drop = FALSE,
+    expand = expansion(add = 0)
+  ) +
+  scale_y_discrete(
+    limits = taxon_levels,
+    drop = FALSE,
+    expand = expansion(add = c(0, 0))
+  ) +
+  guides(
+    fill = guide_colorbar(
+      direction = "horizontal",
+      title.position = "top",
+      title.hjust = 0.5,
+      barwidth = grid::unit(5.6, "cm"),
+      barheight = grid::unit(0.36, "cm"),
+      ticks = TRUE
+    )
+  ) +
+  coord_cartesian(clip = "off") +
+  theme_minimal(base_family = "sans", base_size = 11) +
+  theme(
+    axis.title = element_blank(),
+    axis.text.y = element_blank(),
+    axis.ticks = element_blank(),
+    axis.text.x = element_text(
+      face = "bold",
+      color = "#111111",
+      size = 9.5,
+      lineheight = 0.92,
+      margin = margin(b = 8)
+    ),
+    panel.grid = element_blank(),
+    panel.border = element_rect(
+      color = "#C9CED3",
+      fill = NA,
+      linewidth = 0.55
+    ),
+    legend.position = "bottom",
+    legend.title = element_text(
+      face = "bold",
+      size = 9.0
+    ),
+    legend.text = element_text(size = 8.5),
+    legend.box.margin = margin(8, 0, 0, 0),
+    plot.margin = margin(17, 6, 0, 0)
+  )
+
+p_heatmap_final <- (
+  p_annotation | p_heatmap
+) +
+  patchwork::plot_layout(
+    widths = c(1.70, 2.30),
+    guides = "keep"
+  ) +
+  patchwork::plot_annotation(
+    title = "Changes in key microbial taxa from baseline to week 8",
+    caption = paste0(
+      "* P < 0.05; ** P < 0.01; *** P < 0.001.  ",
+      "Between-group effect = Semaglutide change - NC change.  ",
+      "Colour intensity uses signed square-root scaling for display only."
+    ),
+    theme = theme(
+      plot.title = element_text(
+        face = "bold",
+        size = 19,
+        hjust = 0.5,
+        color = "#111111",
+        margin = margin(b = 12)
+      ),
+      plot.caption = element_text(
+        face = "italic",
+        size = 9.5,
+        hjust = 1,
+        color = "#111111",
+        margin = margin(t = 8)
+      ),
+      plot.margin = margin(10, 16, 10, 12)
+    )
+  )
+
+print(p_heatmap_final)
+
+figure_height <- max(7.8, 0.21 * nrow(heatmap_selected) + 3.0)
+
+
+ggsave(
+  file.path(output_dir, "Input_abundance_heatmap.pdf"),
+  p_heatmap_final,
+  width = 12.8,
+  height = figure_height,
+  device = cairo_pdf,
+  bg = "white",
+  limitsize = FALSE
+)
+
+
+openxlsx::write.xlsx(
+  list(
+    All_taxa_results = interaction_results,
+    Heatmap_taxa = heatmap_selected,
+    Individual_changes = abundance_change
+  ),
+  file.path(output_dir, "Input_abundance_heatmap_analysis_results.xlsx"),
+  rowNames = FALSE,
+  overwrite = TRUE
+)
+
+forest_data <- heatmap_selected %>%
+  mutate(
+    Taxon_label = factor(Taxon_label, levels = taxon_levels),
+    Species_label = gsub("_", " ", as.character(Taxon_label)),
+    P_label = case_when(
+      P_value < 0.001 ~ "P < 0.001",
+      TRUE ~ paste0("P = ", sprintf("%.3f", P_value))
+    ),
+    Interaction_status = case_when(
+      P_value < 0.05 & Estimate > 0 ~ "Semaglutide-favoured",
+      P_value < 0.05 & Estimate < 0 ~ "NC-favoured",
+      TRUE ~ "Not significant"
+    )
+  )
+
+all_ci_values <- c(
+  forest_data$NC_Lower95,
+  forest_data$NC_Upper95,
+  forest_data$Semaglutide_Lower95,
+  forest_data$Semaglutide_Upper95,
+  forest_data$Lower95,
+  forest_data$Upper95
+)
+
+forest_limit <- scale_limit(all_ci_values)
+forest_limit <- forest_limit * 1.08
+
+forest_breaks <- pretty(
+  c(-forest_limit, forest_limit),
+  n = 3
+)
+forest_breaks <- forest_breaks[
+  forest_breaks >= -forest_limit &
+    forest_breaks <= forest_limit
+]
+
+make_change_forest <- function(
+    data,
+    estimate_column,
+    lower_column,
+    upper_column,
+    panel_title,
+    point_color) {
+
+  ggplot(data, aes(y = Taxon_label)) +
+    geom_vline(
+      xintercept = 0,
+      color = "#AEB6BF",
+      linewidth = 0.55,
+      linetype = "dashed"
+    ) +
+    geom_segment(
+      aes(
+        x = .data[[lower_column]],
+        xend = .data[[upper_column]],
+        yend = Taxon_label
+      ),
+      color = point_color,
+      linewidth = 0.78,
+      lineend = "round"
+    ) +
+    geom_point(
+      aes(x = .data[[estimate_column]]),
+      shape = 21,
+      size = 2.85,
+      stroke = 0.50,
+      color = "white",
+      fill = point_color
+    ) +
+    scale_x_continuous(
+      limits = c(-forest_limit, forest_limit),
+      breaks = forest_breaks,
+      expand = expansion(mult = c(0.02, 0.02))
+    ) +
+    scale_y_discrete(
+      limits = taxon_levels,
+      drop = FALSE,
+      expand = expansion(add = c(0, 0))
+    ) +
+    labs(
+      title = panel_title,
+      x = "Change in abundance",
+      y = NULL
+    ) +
+    theme_classic(base_family = "sans", base_size = 10.5) +
+    theme(
+      plot.title = element_text(
+        face = "bold",
+        size = 10.5,
+        hjust = 0.5,
+        lineheight = 0.95,
+        margin = margin(b = 8)
+      ),
+      axis.text.y = element_blank(),
+      axis.ticks.y = element_blank(),
+      axis.title.x = element_text(size = 9.0, margin = margin(t = 6)),
+      axis.text.x = element_text(size = 8.5, color = "#333333"),
+      axis.line.y = element_blank(),
+      plot.margin = margin(17, 4, 2, 4)
+    )
+}
+
+p_nc_forest <- make_change_forest(
+  forest_data,
+  estimate_column = "NC_change",
+  lower_column = "NC_Lower95",
+  upper_column = "NC_Upper95",
+  panel_title = "NC change\nWeek 8 - Baseline",
+  point_color = "#3C5488"
+)
+
+p_semaglutide_forest <- make_change_forest(
+  forest_data,
+  estimate_column = "Semaglutide_change",
+  lower_column = "Semaglutide_Lower95",
+  upper_column = "Semaglutide_Upper95",
+  panel_title = "Semaglutide change\nWeek 8 - Baseline",
+  point_color = "#E64B35"
+)
+
+interaction_colors <- c(
+  "Semaglutide-favoured" = "#D73027",
+  "NC-favoured" = "#2166AC",
+  "Not significant" = "#A7ADB4"
+)
+
+p_interaction_forest <- ggplot(
+  forest_data,
+  aes(y = Taxon_label)
+) +
+  geom_vline(
+    xintercept = 0,
+    color = "#545B62",
+    linewidth = 0.62,
+    linetype = "dashed"
+  ) +
+  geom_segment(
+    aes(
+      x = Lower95,
+      xend = Upper95,
+      yend = Taxon_label,
+      color = Interaction_status
+    ),
+    linewidth = 0.82,
+    lineend = "round"
+  ) +
+  geom_point(
+    aes(
+      x = Estimate,
+      fill = Interaction_status
+    ),
+    shape = 21,
+    size = 3.0,
+    stroke = 0.45,
+    color = "white"
+  ) +
+  scale_color_manual(values = interaction_colors, guide = "none") +
+  scale_fill_manual(
+    values = interaction_colors,
+    name = "Group x Time effect"
+  ) +
+  scale_x_continuous(
+    limits = c(-forest_limit, forest_limit),
+    breaks = forest_breaks,
+    expand = expansion(mult = c(0.02, 0.02))
+  ) +
+  scale_y_discrete(
+    limits = taxon_levels,
+    drop = FALSE,
+    expand = expansion(add = c(0, 0))
+  ) +
+  labs(
+    title = "Group x Time effect\nDifference-in-change",
+    x = "Interaction estimate (95% CI)",
+    y = NULL
+  ) +
+  theme_classic(base_family = "sans", base_size = 10.5) +
+  theme(
+    plot.title = element_text(
+      face = "bold",
+      size = 10.5,
+      hjust = 0.5,
+      lineheight = 0.95,
+      margin = margin(b = 8)
+    ),
+    axis.text.y = element_blank(),
+    axis.ticks.y = element_blank(),
+    axis.title.x = element_text(size = 9.0, margin = margin(t = 6)),
+    axis.text.x = element_text(size = 8.5, color = "#333333"),
+    axis.line.y = element_blank(),
+    legend.position = "bottom",
+    legend.title = element_text(face = "bold", size = 8.5),
+    legend.text = element_text(size = 8.0),
+    legend.key.width = grid::unit(0.38, "cm"),
+    plot.margin = margin(17, 4, 2, 4)
+  )
+
+p_pvalue <- ggplot(
+  forest_data,
+  aes(y = Taxon_label, x = 0)
+) +
+  geom_text(
+    aes(
+      label = P_label,
+      fontface = ifelse(P_value < 0.05, "bold", "plain"),
+      color = ifelse(P_value < 0.05, "Significant", "Not significant")
+    ),
+    hjust = 0,
+    size = 3.25
+  ) +
+  scale_color_manual(
+    values = c(
+      "Significant" = "#111111",
+      "Not significant" = "#777777"
+    ),
+    guide = "none"
+  ) +
+  scale_y_discrete(
+    limits = taxon_levels,
+    drop = FALSE,
+    expand = expansion(add = c(0, 0))
+  ) +
+  scale_x_continuous(limits = c(0, 1), expand = c(0, 0)) +
+  labs(
+    title = "Interaction\nP value",
+    x = NULL,
+    y = NULL
+  ) +
+  coord_cartesian(clip = "off") +
+  theme_void(base_family = "sans") +
+  theme(
+    plot.title = element_text(
+      face = "bold",
+      size = 10.5,
+      hjust = 0,
+      lineheight = 0.95,
+      margin = margin(b = 8)
+    ),
+    plot.margin = margin(17, 2, 2, 5)
+  )
+
+p_species_forest <- p_annotation +
+  theme(legend.position = "none")
+
+p_forest_final <- (
+  p_species_forest |
+    p_nc_forest |
+    p_semaglutide_forest |
+    p_interaction_forest |
+    p_pvalue
+) +
+  patchwork::plot_layout(
+    widths = c(2.15, 1.25, 1.25, 1.40, 0.72),
+    guides = "collect"
+  ) +
+  patchwork::plot_annotation(
+    title = "Changes in key microbial taxa from baseline to week 8",
+    subtitle = paste0(
+      "Points show model-estimated changes; horizontal lines show 95% CIs. ",
+      "Group x Time = Semaglutide change - NC change."
+    ),
+    caption = paste0(
+      "P values are two-sided interaction tests from linear mixed-effects models. ",
+      "Positive interaction estimates indicate a greater increase in the Semaglutide group."
+    ),
+    theme = theme(
+      plot.title = element_text(
+        face = "bold",
+        size = 18,
+        hjust = 0,
+        color = "#111111"
+      ),
+      plot.subtitle = element_text(
+        size = 10,
+        hjust = 0,
+        color = "#4E5963",
+        margin = margin(t = 3, b = 10)
+      ),
+      plot.caption = element_text(
+        size = 9,
+        hjust = 1,
+        color = "#4E5963",
+        margin = margin(t = 9)
+      ),
+      plot.margin = margin(10, 14, 10, 10)
+    )
+  ) &
+  theme(legend.position = "bottom")
+
+print(p_forest_final)
+
+forest_height <- max(
+  9.5,
+  0.31 * nrow(forest_data) + 3.7
+)
+
+ggsave(
+  file.path(output_dir, "Input_abundance_three_forest_columns.png"),
+  p_forest_final,
+  width = 17.5,
+  height = forest_height,
+  dpi = 600,
+  bg = "white",
+  limitsize = FALSE
+)
+
+ggsave(
+  file.path(output_dir, "Input_abundance_three_forest_columns.pdf"),
+  p_forest_final,
+  width = 17.5,
+  height = forest_height,
+  device = cairo_pdf,
+  bg = "white",
+  limitsize = FALSE
+)
+
+forest_output <- forest_data %>%
+  transmute(
+    Taxon,
+    Taxon_label = as.character(Taxon_label),
+    NC_change,
+    NC_Lower95,
+    NC_Upper95,
+    Semaglutide_change,
+    Semaglutide_Lower95,
+    Semaglutide_Upper95,
+    Interaction_estimate = Estimate,
+    Interaction_Lower95 = Lower95,
+    Interaction_Upper95 = Upper95,
+    Interaction_P_value = P_value,
+    Interaction_FDR = FDR,
+    Direction,
+    Significant_P05 = P_value < 0.05
+  )
+
+
+
+openxlsx::write.xlsx(
+  forest_output,
+  file.path(output_dir, "Three_forest_columns_results.xlsx"),
+  rowNames = FALSE,
+  overwrite = TRUE
+)
