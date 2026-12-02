@@ -1,0 +1,749 @@
+options(stringsAsFactors = FALSE)
+
+library(openxlsx)
+library(dplyr)
+library(tidyr)
+library(stringr)
+library(ggplot2)
+library(patchwork)
+library(scales)
+library(lme4)
+library(lmerTest)
+library(emmeans)
+
+abundance_file <- "pathway_abundance.xlsx"
+category_file <- "pathway_categories.xlsx"
+statistics_file <- "pathway_longitudinal_statistics.xlsx"
+
+df_stats <- openxlsx::read.xlsx(
+  statistics_file,
+  sheet = "Significant_Comm_Pathways",
+  check.names = FALSE
+)
+
+df_stats <- df_stats %>%
+  mutate(
+    Pathway_ID = stringr::str_trim(sub(":.*", "", Pathway)),
+    Short_Name = Pathway_ID,
+    Trend_Label = ifelse(
+      Trend_P < 0.001,
+      "<0.001",
+      sprintf("%.3f", Trend_P)
+    )
+  )
+
+df_category <- openxlsx::read.xlsx(
+  category_file,
+  check.names = FALSE
+)
+
+colnames(df_category)[1:2] <- c("Pathway_ID", "Category")
+
+df_category <- df_category %>%
+  mutate(
+    Pathway_ID = stringr::str_trim(
+      sub(":.*", "", Pathway_ID)
+    )
+  ) %>%
+  select(Pathway_ID, Category) %>%
+  distinct(Pathway_ID, .keep_all = TRUE)
+
+df_stats <- df_stats %>%
+  left_join(df_category, by = "Pathway_ID") %>%
+  mutate(
+    Category = ifelse(
+      is.na(Category),
+      "Unknown",
+      Category
+    )
+  )
+
+preferred_category_order <- c(
+  "Central carbon metabolism",
+  "Bile acid metabolism",
+  "TCA cycle",
+  "Amino acid metabolism"
+)
+
+available_categories <- unique(as.character(df_stats$Category))
+remaining_categories <- setdiff(
+  available_categories,
+  preferred_category_order
+)
+
+category_top_to_bottom <- c(
+  preferred_category_order[
+    preferred_category_order %in% available_categories
+  ],
+  remaining_categories
+)
+
+df_stats$Category <- factor(
+  df_stats$Category,
+  levels = rev(category_top_to_bottom)
+)
+
+df_stats <- df_stats %>%
+  distinct(Pathway_ID, .keep_all = TRUE) %>%
+  arrange(desc(Category), desc(Short_Name)) %>%
+  mutate(Pathway_Order = row_number())
+
+pathway_order <- df_stats$Pathway_ID
+
+abundance_data <- openxlsx::read.xlsx(
+  abundance_file,
+  sheet = "Sheet1",
+  check.names = FALSE
+)
+
+colnames(abundance_data)[1] <- "SampleID"
+
+abundance_data <- abundance_data %>%
+  mutate(
+    SampleID = as.character(SampleID),
+    Code = sub(".*_", "", SampleID),
+    SubjectID = sub("_[^_]+$", "", SampleID),
+
+    Arm = case_when(
+      Code %in% c("0", "1", "2", "4", "8") ~ "Semaglutide",
+      Code %in% c("5", "7") ~ "NC",
+      TRUE ~ NA_character_
+    ),
+
+    Time_all = case_when(
+      Code == "0" ~ "Baseline",
+      Code == "1" ~ "Week 1",
+      Code == "2" ~ "Week 2",
+      Code == "4" ~ "Week 4",
+      Code == "8" ~ "Week 8",
+      Code == "5" ~ "Baseline",
+      Code == "7" ~ "Week 8",
+      TRUE ~ NA_character_
+    )
+  ) %>%
+  filter(!is.na(Arm), !is.na(Time_all))
+
+information_columns <- c(
+  "SampleID", "Code", "SubjectID", "Arm", "Time_all"
+)
+
+abundance_columns <- setdiff(
+  names(abundance_data),
+  information_columns
+)
+
+pathway_map <- data.frame(
+  Abundance_column = abundance_columns,
+  stringsAsFactors = FALSE
+) %>%
+  mutate(
+    Pathway_ID = stringr::str_trim(sub(":.*", "", Abundance_column))
+  ) %>%
+  distinct(Pathway_ID, .keep_all = TRUE)
+
+pathway_match <- df_stats %>%
+  select(Pathway, Pathway_ID, Short_Name, Category, Pathway_Order) %>%
+  distinct() %>%
+  left_join(pathway_map, by = "Pathway_ID")
+
+missing_pathways <- pathway_match %>%
+  filter(is.na(Abundance_column))
+
+pathway_match <- pathway_match %>%
+  filter(!is.na(Abundance_column)) %>%
+  distinct(Pathway_ID, .keep_all = TRUE)
+
+long_data <- abundance_data %>%
+  select(
+    all_of(information_columns),
+    all_of(pathway_match$Abundance_column)
+  ) %>%
+  pivot_longer(
+    cols = all_of(pathway_match$Abundance_column),
+    names_to = "Abundance_column",
+    values_to = "Abundance"
+  ) %>%
+  left_join(
+    pathway_match %>%
+      select(
+        Abundance_column,
+        Pathway_ID,
+        Pathway,
+        Short_Name,
+        Category,
+        Pathway_Order
+      ),
+    by = "Abundance_column"
+  ) %>%
+  mutate(
+    Abundance = suppressWarnings(as.numeric(Abundance))
+  ) %>%
+  filter(
+    !is.na(Pathway_ID),
+    is.finite(Abundance)
+  )
+
+smg_time_levels <- c(
+  "Baseline", "Week 1", "Week 2", "Week 4", "Week 8"
+)
+
+smg_long <- long_data %>%
+  filter(
+    Arm == "Semaglutide",
+    Time_all %in% smg_time_levels
+  ) %>%
+  mutate(
+    Time_all = factor(
+      Time_all,
+      levels = smg_time_levels
+    )
+  )
+
+smg_summary <- smg_long %>%
+  group_by(
+    Pathway_ID, Short_Name, Category,
+    Pathway_Order, Time_all
+  ) %>%
+  summarise(
+    N = sum(!is.na(Abundance)),
+    Mean = mean(Abundance, na.rm = TRUE),
+    SD = sd(Abundance, na.rm = TRUE),
+    .groups = "drop"
+  ) %>%
+  left_join(
+    df_stats %>%
+      select(
+        Pathway_ID,
+        P_Week1_vs_Base,
+        P_Week2_vs_Base,
+        P_Week4_vs_Base,
+        P_Week8_vs_Base,
+        Trend_P,
+        Trend_Label
+      ),
+    by = "Pathway_ID"
+  )
+
+get_star <- function(p) {
+  dplyr::case_when(
+    p < 0.001 ~ "***",
+    p < 0.01 ~ "**",
+    p < 0.05 ~ "*",
+    TRUE ~ ""
+  )
+}
+
+smg_summary <- smg_summary %>%
+  rowwise() %>%
+  mutate(
+    Star = case_when(
+      Time_all == "Week 1" ~ get_star(P_Week1_vs_Base),
+      Time_all == "Week 2" ~ get_star(P_Week2_vs_Base),
+      Time_all == "Week 4" ~ get_star(P_Week4_vs_Base),
+      Time_all == "Week 8" ~ get_star(P_Week8_vs_Base),
+      TRUE ~ ""
+    )
+  ) %>%
+  ungroup()
+
+paired_data <- long_data %>%
+  filter(Time_all %in% c("Baseline", "Week 8")) %>%
+  group_by(Arm, SubjectID, Pathway_ID) %>%
+  filter(n_distinct(Time_all) == 2) %>%
+  ungroup() %>%
+  mutate(
+    Arm = factor(
+      Arm,
+      levels = c("NC", "Semaglutide")
+    ),
+    Time = factor(
+      Time_all,
+      levels = c("Baseline", "Week 8")
+    ),
+    Sqrt_abundance = sqrt(pmax(Abundance, 0))
+  )
+
+paired_subjects <- paired_data %>%
+  distinct(Arm, SubjectID) %>%
+  count(Arm, name = "Paired_N")
+
+run_one_pathway <- function(pathway_name) {
+
+  model_data <- paired_data %>%
+    filter(Pathway_ID == pathway_name) %>%
+    droplevels()
+
+  n_smg <- model_data %>%
+    filter(Arm == "Semaglutide") %>%
+    distinct(SubjectID) %>%
+    nrow()
+
+  n_nc <- model_data %>%
+    filter(Arm == "NC") %>%
+    distinct(SubjectID) %>%
+    nrow()
+
+  empty_result <- data.frame(
+    Pathway_ID = pathway_name,
+    N_Semaglutide = n_smg,
+    N_NC = n_nc,
+    Delta_Semaglutide = NA_real_,
+    P_Semaglutide = NA_real_,
+    Delta_NC = NA_real_,
+    P_NC = NA_real_,
+    Difference_in_change = NA_real_,
+    P_interaction = NA_real_,
+    stringsAsFactors = FALSE
+  )
+
+  eligible <- n_smg >= 3L && n_nc >= 3L
+  for (fit_index in seq_len(as.integer(eligible))) {
+    return(tryCatch({
+      model <- lmerTest::lmer(
+        Sqrt_abundance ~ Arm * Time + (1 | SubjectID),
+        data = model_data, REML = FALSE
+      )
+      emm <- emmeans::emmeans(model, ~ Time | Arm)
+      changes <- as.data.frame(emmeans::contrast(
+        emm, method = list("Week 8 - Baseline" = c(-1, 1)),
+        by = "Arm", adjust = "none"
+      ))
+      smg <- match("Semaglutide", changes$Arm)
+      nc <- match("NC", changes$Arm)
+      tests <- as.data.frame(stats::anova(model, type = 3))
+
+      empty_result$Delta_Semaglutide <- changes$estimate[smg]
+      empty_result$P_Semaglutide <- changes$p.value[smg]
+      empty_result$Delta_NC <- changes$estimate[nc]
+      empty_result$P_NC <- changes$p.value[nc]
+      empty_result$Difference_in_change <- changes$estimate[smg] - changes$estimate[nc]
+      empty_result$P_interaction <- tests[match("Arm:Time", rownames(tests)), "Pr(>F)"]
+      empty_result$Model_status <- "Fitted"
+      empty_result
+    }, error = function(e) {
+      empty_result$Model_status <- conditionMessage(e)
+      empty_result
+    }))
+  }
+
+  empty_result$Model_status <- "Fewer than three paired participants in an arm"
+  empty_result
+}
+
+model_results <- lapply(
+  pathway_match$Pathway_ID,
+  run_one_pathway
+) %>%
+  bind_rows() %>%
+  left_join(
+    df_stats %>%
+      select(
+        Pathway_ID, Pathway, Short_Name,
+        Category, Pathway_Order
+      ),
+    by = "Pathway_ID"
+  ) %>%
+  mutate(
+    FDR_Semaglutide = p.adjust(P_Semaglutide, method = "BH"),
+    FDR_NC = p.adjust(P_NC, method = "BH"),
+    FDR_interaction = p.adjust(P_interaction, method = "BH"),
+
+    Star_Semaglutide = sapply(P_Semaglutide, get_star),
+    Star_NC = sapply(P_NC, get_star),
+    Star_interaction = sapply(P_interaction, get_star),
+
+    P_SMG_label = ifelse(
+      is.na(P_Semaglutide), "NA",
+      ifelse(P_Semaglutide < 0.001, "<0.001", sprintf("%.3f", P_Semaglutide))
+    ),
+    P_NC_label = ifelse(
+      is.na(P_NC), "NA",
+      ifelse(P_NC < 0.001, "<0.001", sprintf("%.3f", P_NC))
+    ),
+    P_interaction_label = ifelse(
+      is.na(P_interaction), "NA",
+      ifelse(P_interaction < 0.001, "<0.001", sprintf("%.3f", P_interaction))
+    )
+  ) %>%
+  arrange(Pathway_Order)
+
+heatmap_summary <- paired_data %>%
+  group_by(
+    Pathway_ID, Short_Name, Category,
+    Pathway_Order, Arm, Time
+  ) %>%
+  summarise(
+    N = sum(!is.na(Abundance)),
+    Mean_abundance = mean(Abundance, na.rm = TRUE),
+    .groups = "drop"
+  ) %>%
+  mutate(
+    GroupTime = case_when(
+      Arm == "Semaglutide" & Time == "Baseline" ~ "SMG Baseline",
+      Arm == "Semaglutide" & Time == "Week 8" ~ "SMG Week 8",
+      Arm == "NC" & Time == "Baseline" ~ "NC Baseline",
+      Arm == "NC" & Time == "Week 8" ~ "NC Week 8"
+    ),
+    GroupTime = factor(
+      GroupTime,
+      levels = c(
+        "SMG Baseline", "SMG Week 8",
+        "NC Baseline", "NC Week 8"
+      )
+    )
+  ) %>%
+  mutate(
+    Abundance_label = formatC(
+      Mean_abundance,
+      format = "e",
+      digits = 2
+    )
+  )
+
+pathway_abundance_order <- smg_summary %>%
+  dplyr::group_by(
+    Pathway_ID,
+    Short_Name,
+    Category
+  ) %>%
+  dplyr::summarise(
+    Overall_mean_abundance = mean(Mean, na.rm = TRUE),
+    Maximum_mean_abundance = max(Mean, na.rm = TRUE),
+    .groups = "drop"
+  ) %>%
+  dplyr::mutate(
+    Category = factor(
+      Category,
+      levels = levels(df_stats$Category)
+    )
+  ) %>%
+  dplyr::arrange(
+    dplyr::desc(Category),
+    dplyr::desc(Overall_mean_abundance),
+    dplyr::desc(Maximum_mean_abundance)
+  )
+
+pathway_levels <- rev(pathway_abundance_order$Short_Name)
+
+smg_summary$Short_Name <- factor(
+  smg_summary$Short_Name,
+  levels = pathway_levels
+)
+
+heatmap_summary$Short_Name <- factor(
+  heatmap_summary$Short_Name,
+  levels = pathway_levels
+)
+
+model_results$Short_Name <- factor(
+  model_results$Short_Name,
+  levels = pathway_levels
+)
+
+time_colors <- c(
+  "Baseline" = "#3C5488FF",
+  "Week 1" = "#4DBBD5FF",
+  "Week 2" = "#00A087FF",
+  "Week 4" = "#F39B7FFF",
+  "Week 8" = "#E64B35FF"
+)
+
+category_names <- levels(df_stats$Category)
+
+category_palette <- c(
+  "#8B6B4AFF",
+  "#E5B522FF",
+  "#D65A9EFF",
+
+  "#8A5CC7FF"
+)
+
+category_colors <- setNames(
+  rep_len(category_palette, length(category_names)),
+  category_names
+)
+
+category_strip <- df_stats %>%
+  select(Short_Name, Category) %>%
+  distinct() %>%
+  mutate(
+    Short_Name = factor(
+      Short_Name,
+      levels = pathway_levels
+    )
+  )
+
+p_strip <- ggplot(
+  category_strip,
+  aes(x = 1, y = Short_Name, fill = Category)
+) +
+  geom_tile() +
+  scale_fill_manual(
+    values = category_colors,
+    breaks = category_top_to_bottom
+  ) +
+  labs(fill = "Category") +
+  theme_void(base_size = 11) +
+  theme(
+    legend.position = "bottom",
+    legend.title = element_text(face = "bold"),
+    plot.margin = margin(5, 0, 5, 0)
+  )
+
+p_bar <- ggplot(
+  smg_summary,
+  aes(x = Mean, y = Short_Name, fill = Time_all)
+) +
+  geom_col(
+    position = position_dodge(width = 0.80),
+    width = 0.70
+  ) +
+  geom_errorbar(
+    aes(
+      xmin = Mean,
+      xmax = Mean + SD
+    ),
+    orientation = "y",
+    position = position_dodge(width = 0.80),
+    width = 0.22,
+    linewidth = 0.30
+  ) +
+  geom_text(
+    aes(
+      x = Mean + SD,
+      label = Star
+    ),
+    position = position_dodge(width = 0.80),
+    hjust = -0.15,
+    size = 3
+  ) +
+  geom_hline(
+    yintercept = seq_len(max(length(pathway_levels) - 1L, 0L)) + 0.5,
+    color = "#D9D9D9",
+    linetype = "dashed",
+    linewidth = 0.35
+  ) +
+  scale_x_continuous(
+    trans = "sqrt",
+    breaks = scales::pretty_breaks(n = 5),
+    expand = expansion(mult = c(0, 0.18))
+  ) +
+  scale_fill_manual(values = time_colors) +
+  labs(
+    title = "Semaglutide longitudinal analysis",
+    x = "Pathway abundance (sqrt scale)",
+    y = NULL,
+    fill = "Time point"
+  ) +
+  theme_classic(base_size = 11) +
+  theme(
+    plot.title = element_text(
+      face = "bold",
+      size = 15,
+      hjust = 0.5
+    ),
+    axis.text.y = element_text(size = 9, color = "black"),
+    axis.text.x = element_text(
+      angle = 30,
+      hjust = 1,
+      color = "black"
+    ),
+    axis.title.x = element_text(face = "bold"),
+    legend.position = "bottom",
+    legend.title = element_text(face = "bold"),
+    plot.margin = margin(5, 5, 5, 5)
+  )
+
+trend_data <- df_stats %>%
+  select(Short_Name, Trend_Label) %>%
+  distinct() %>%
+  mutate(
+    Short_Name = factor(
+      Short_Name,
+      levels = pathway_levels
+    )
+  )
+
+p_trend <- ggplot(
+  trend_data,
+  aes(x = 1, y = Short_Name)
+) +
+  geom_text(
+    aes(label = Trend_Label),
+    size = 3.2
+  ) +
+  scale_x_continuous(limits = c(0.7, 1.3)) +
+  labs(title = "P trend") +
+  theme_void(base_size = 11) +
+  theme(
+    plot.title = element_text(
+      hjust = 0.5,
+      face = "bold",
+      size = 10
+    ),
+    plot.margin = margin(5, 4, 5, 4)
+  )
+
+p_heatmap <- ggplot(
+  heatmap_summary,
+  aes(x = GroupTime, y = Short_Name, fill = Mean_abundance)
+) +
+  geom_tile(
+    color = "white",
+    linewidth = 0.55,
+    width = 0.78,
+    height = 0.72
+  ) +
+  scale_fill_gradientn(
+    colours = c(
+      "#FCC3BA",
+      "#FB8072",
+      time_colors[["Week 4"]],
+      time_colors[["Week 8"]]
+    ),
+    labels = scales::label_scientific(digits = 2),
+    na.value = "#E6E6E6",
+    name = "Mean raw\nabundance"
+  ) +
+  scale_x_discrete(
+    labels = c(
+      "SMG Baseline" = "SMG\nBaseline",
+      "SMG Week 8" = "SMG\nWeek 8",
+      "NC Baseline" = "NC\nBaseline",
+      "NC Week 8" = "NC\nWeek 8"
+    )
+  ) +
+  labs(
+    title = "Baseline and Week 8 raw abundance",
+    x = NULL,
+    y = NULL
+  ) +
+  theme_classic(base_size = 11) +
+  theme(
+    plot.title = element_text(
+      face = "bold",
+      size = 15,
+      hjust = 0.5
+    ),
+    axis.text.x = element_text(
+      face = "bold",
+      size = 8,
+      color = "black"
+    ),
+    axis.text.y = element_blank(),
+    axis.ticks = element_blank(),
+    axis.line = element_blank(),
+    legend.position = "bottom",
+    legend.title = element_text(face = "bold"),
+    plot.margin = margin(5, 5, 5, 5)
+  )
+
+pvalue_plot_data <- model_results %>%
+  transmute(
+    Short_Name,
+    Test = "Group x Time",
+    P_label = paste0(P_interaction_label, Star_interaction)
+  ) %>%
+  mutate(
+    Test = factor(
+      Test,
+      levels = "Group x Time"
+    ),
+    Short_Name = factor(
+      Short_Name,
+      levels = pathway_levels
+    )
+  )
+
+p_pvalues <- ggplot(
+  pvalue_plot_data,
+  aes(x = Test, y = Short_Name)
+) +
+  geom_text(
+    aes(label = P_label),
+    size = 2.8
+  ) +
+  scale_x_discrete(
+    labels = c(
+      "Group x Time" = "Group x Time\nP value"
+    )
+  ) +
+  labs(
+    title = "Interaction",
+    x = NULL,
+    y = NULL
+  ) +
+  theme_void(base_size = 11) +
+  theme(
+    plot.title = element_text(
+      face = "bold",
+      size = 10,
+      hjust = 0.5
+    ),
+    axis.text.x = element_text(
+      face = "bold",
+      size = 8,
+      color = "black"
+    ),
+    plot.margin = margin(5, 2, 5, 2)
+  )
+
+row_scale <- function() scale_y_discrete(
+  limits = pathway_levels, drop = FALSE, expand = expansion(add = 0.6)
+)
+
+final_plot <- (p_strip + row_scale()) + (p_bar + row_scale()) +
+  (p_trend + row_scale()) + (p_heatmap + row_scale()) +
+  (p_pvalues + row_scale()) +
+  patchwork::plot_layout(
+    ncol = 5,
+    widths = c(0.035, 0.26, 0.055, 0.09, 0.075)
+  ) +
+  patchwork::plot_annotation(
+    subtitle = paste0(
+      "Paired Baseline-Week 8 analysis: Semaglutide n = ",
+      paired_subjects$Paired_N[paired_subjects$Arm == "Semaglutide"],
+      "; NC n = ",
+      paired_subjects$Paired_N[paired_subjects$Arm == "NC"]
+    ),
+    theme = theme(
+      plot.subtitle = element_text(
+        hjust = 0.5,
+        size = 10,
+        color = "#4D5965"
+      )
+    )
+  )
+
+figure_height <- max(
+  8.5,
+  length(pathway_levels) * 0.58
+)
+
+
+
+ggsave(
+  "pathways.pdf",
+  final_plot,
+  width = 16.5,
+  height = figure_height,
+  bg = "white"
+)
+
+included_subjects <- paired_data %>%
+  distinct(Arm, SubjectID) %>%
+  arrange(Arm, SubjectID)
+
+openxlsx::write.xlsx(
+  list(
+    Mixed_model_results = model_results,
+    Four_group_means = heatmap_summary,
+    SMG_five_timepoint_summary = smg_summary,
+    Pathway_order_within_category = pathway_abundance_order,
+    Included_paired_subjects = included_subjects,
+    Unmatched_pathways = missing_pathways
+  ),
+  file = "SMG_NC_functional_pathway_results.xlsx",
+  rowNames = FALSE,
+  overwrite = TRUE
+)
