@@ -1,0 +1,1611 @@
+packages <- c("readxl", "openxlsx", "dplyr", "stringr", "ggplot2",
+              "microeco", "vegan", "tidyr", "ggsignif", "patchwork")
+invisible(lapply(packages, library, character.only = TRUE))
+
+args <- commandArgs(trailingOnly = TRUE)
+abundance_file <- dplyr::coalesce(args[1L], "abundance.tsv")
+metadata_file <- dplyr::coalesce(args[2L], "metadata.csv")
+output_dir <- dplyr::coalesce(args[3L], "microbiome_results")
+dir.create(output_dir, recursive = TRUE, showWarnings = FALSE)
+
+lefse_alpha <- 1
+
+lefse_boots <- 99
+
+lefse_norm <- 1000000
+lefse_resample_fraction <- 0.6667
+lefse_minimum_subsample <- 3
+
+lda_plot_p_cutoff <- 0.05
+lda_plot_threshold <- 2
+
+group_colors <- c(
+  "0" = "#3C5488FF",
+  "1" = "#4DBBD5FF",
+  "2" = "#00A087FF",
+  "3" = "#F39B7FFF",
+  "4" = "#E64B35FF"
+)
+
+max_zero_proportion <- 0.50
+
+read_metadata <- function(path) {
+  csv <- function(x) read.csv(x, check.names = FALSE, colClasses = "character")
+  tsv <- function(x) read.delim(x, check.names = FALSE, colClasses = "character")
+  excel <- function(x) as.data.frame(readxl::read_excel(x, sheet = 1, col_types = "text"))
+  readers <- list(csv = csv, tsv = tsv, txt = tsv, xls = excel, xlsx = excel)
+  readers[[tolower(tools::file_ext(path))]](path)
+}
+
+metadata <- read_metadata(metadata_file)
+names(metadata) <- trimws(names(metadata))
+
+metadata <- metadata %>%
+  transmute(
+    gutID = trimws(as.character(gutID)),
+    group = trimws(as.character(group))
+  ) %>%
+  filter(
+    !is.na(gutID),
+    gutID != "",
+    group %in% c("0", "1", "2", "3", "4")
+  )
+
+cat("Metadata sample numbers:\n")
+print(table(metadata$group))
+
+abundance_raw <- read.delim(
+  abundance_file,
+  header = TRUE,
+  sep = "\t",
+  check.names = FALSE,
+  stringsAsFactors = FALSE,
+  quote = "",
+  comment.char = ""
+)
+
+original_taxonomy_column <- names(abundance_raw)[1]
+names(abundance_raw)[1] <- "clade_name"
+abundance_raw$clade_name <- as.character(abundance_raw$clade_name)
+
+cat(
+  "Taxonomy column: ", original_taxonomy_column,
+  "\nTaxonomic rows: ", nrow(abundance_raw),
+  "\nSample columns: ", ncol(abundance_raw) - 1,
+  "\n",
+  sep = ""
+)
+
+sample_ids <- metadata$gutID
+
+abundance_selected <- abundance_raw %>%
+  select(clade_name, all_of(sample_ids))
+
+abundance_selected[sample_ids] <- lapply(
+  abundance_selected[sample_ids],
+  function(x) {
+    x <- as.numeric(x)
+    x[is.na(x)] <- 0
+
+    x
+  }
+)
+
+openxlsx::write.xlsx(
+  abundance_selected,
+  file = file.path(
+    output_dir,
+    "Abundance_all_ranks.xlsx"
+  ),
+  rowNames = FALSE,
+  overwrite = TRUE
+)
+
+species_rows <- grepl("(^|\\|)s__[^|]+$", abundance_selected$clade_name)
+plain_species <- tolower(trimws(original_taxonomy_column)) == "species" &
+  !any(species_rows) & !is.na(abundance_selected$clade_name) &
+  nzchar(trimws(abundance_selected$clade_name))
+abundance_selected$clade_name[plain_species] <-
+  paste0("s__", trimws(abundance_selected$clade_name[plain_species]))
+species_rows <- species_rows | plain_species
+
+species_abundance_export <- abundance_selected[species_rows, , drop = FALSE]
+
+openxlsx::write.xlsx(
+  species_abundance_export,
+  file = file.path(
+    output_dir,
+    "Abundance_species.xlsx"
+  ),
+  rowNames = FALSE,
+  overwrite = TRUE
+)
+
+otu_species <- species_abundance_export
+
+feature_ids <- paste0("OTU_", seq_len(nrow(otu_species)))
+rownames(otu_species) <- feature_ids
+
+extract_rank <- function(x, prefix) {
+  stringr::str_extract(
+    x,
+    paste0("(?<=", prefix, ")[^|]+")
+  )
+}
+
+phylum_raw <- extract_rank(
+  otu_species$clade_name,
+  "p__"
+)
+
+archaea_phyla <- c(
+  "Methanobacteriota",
+  "Thermoplasmatota",
+  "Halobacteriota"
+)
+
+tax_table_master <- data.frame(
+  kingdom = ifelse(
+    phylum_raw %in% archaea_phyla,
+    "Archaea",
+    "Bacteria"
+  ),
+  phylum = phylum_raw,
+  class = extract_rank(otu_species$clade_name, "c__"),
+  order = extract_rank(otu_species$clade_name, "o__"),
+  family = extract_rank(otu_species$clade_name, "f__"),
+  genus = extract_rank(otu_species$clade_name, "g__"),
+  species = extract_rank(otu_species$clade_name, "s__"),
+  row.names = feature_ids,
+  check.names = FALSE,
+  stringsAsFactors = FALSE
+)
+
+rank_prefixes <- c(
+  kingdom = "k__",
+  phylum = "p__",
+  class = "c__",
+  order = "o__",
+  family = "f__",
+  genus = "g__",
+  species = "s__"
+)
+
+for (rank_name in names(rank_prefixes)) {
+  prefix_now <- rank_prefixes[[rank_name]]
+
+  tax_table_master[[rank_name]] <- ifelse(
+    is.na(tax_table_master[[rank_name]]) |
+      tax_table_master[[rank_name]] == "",
+    NA_character_,
+    paste0(prefix_now, tax_table_master[[rank_name]])
+  )
+}
+
+otu_table_master <- as.data.frame(
+  otu_species[, sample_ids, drop = FALSE],
+  check.names = FALSE
+)
+
+rownames(otu_table_master) <- feature_ids
+
+zero_proportion <- rowMeans(otu_table_master == 0)
+keep_features <- zero_proportion <= max_zero_proportion
+
+otu_table_master <- otu_table_master[
+  keep_features,
+  ,
+  drop = FALSE
+]
+
+tax_table_master <- tax_table_master[
+  rownames(otu_table_master),
+  ,
+  drop = FALSE
+]
+
+cat(
+  "Species rows before prevalence filtering: ",
+  sum(species_rows),
+  "\nSpecies rows after prevalence filtering: ",
+  nrow(otu_table_master),
+  "\n",
+  sep = ""
+)
+
+write.csv(
+  metadata,
+  file.path(output_dir, "metadata_used.csv"),
+  row.names = FALSE
+)
+
+build_comparison_data <- function(target_group) {
+  target_group <- as.character(target_group)
+
+  metadata_now <- metadata %>%
+    filter(group %in% c("0", target_group)) %>%
+    mutate(
+      Group = factor(
+        group,
+        levels = c("0", target_group)
+      )
+    ) %>%
+    select(gutID, Group)
+
+  sample_table_now <- metadata_now %>%
+    select(Group) %>%
+    as.data.frame()
+
+  rownames(sample_table_now) <- metadata_now$gutID
+
+  otu_now <- otu_table_master[
+    ,
+    metadata_now$gutID,
+    drop = FALSE
+  ]
+
+  otu_now <- otu_now[
+    rowSums(otu_now, na.rm = TRUE) > 0,
+    ,
+    drop = FALSE
+  ]
+
+  tax_now <- tax_table_master[
+    rownames(otu_now),
+    ,
+    drop = FALSE
+  ]
+
+  data_now <- microeco::microtable$new(
+    otu_table = as.data.frame(otu_now, check.names = FALSE),
+    sample_table = sample_table_now,
+    tax_table = as.data.frame(tax_now, check.names = FALSE)
+  )
+
+  data_now$filter_pollution(
+    taxa = c("mitochondria", "chloroplast")
+  )
+
+  data_now$tidy_dataset()
+
+  return(data_now)
+}
+
+data_1 <- build_comparison_data("1")
+data_2 <- build_comparison_data("2")
+data_3 <- build_comparison_data("3")
+data_4 <- build_comparison_data("4")
+
+run_lefse_all_taxa <- function(
+    dataset,
+    target_group,
+    comparison_dir
+) {
+  dir.create(
+    comparison_dir,
+    recursive = TRUE,
+    showWarnings = FALSE
+  )
+
+  set.seed(123)
+
+  fit <- microeco::trans_diff$new(
+    dataset = dataset,
+    method = "lefse",
+    group = "Group",
+    taxa_level = "species",
+    alpha = lefse_alpha,
+    p_adjust_method = "BH",
+    lefse_norm = lefse_norm,
+    nresam = lefse_resample_fraction,
+    boots = lefse_boots,
+    lefse_min_subsam = lefse_minimum_subsample
+  )
+
+  result_now <- bind_rows(
+    tibble::tibble(Taxa = character(), Group = character(),
+                   LDA = numeric(), P.adj = numeric()),
+    fit$res_diff
+  )
+
+  result_now <- result_now %>%
+    mutate(
+      Taxa = as.character(Taxa),
+      Group = as.character(Group),
+      LDA = as.numeric(LDA),
+      P.adj = as.numeric(P.adj),
+      Comparison = paste0(target_group, "_vs_0"),
+      Status = case_when(
+        P.adj < 0.001 ~ "P < 0.001",
+        P.adj < 0.01 ~ "P < 0.01",
+        P.adj < 0.05 ~ "P < 0.05",
+        is.na(P.adj) ~ NA_character_,
+        TRUE ~ "Adjusted P >= 0.05"
+      )
+    ) %>%
+    arrange(P.adj, desc(LDA)) %>%
+    distinct(Taxa, .keep_all = TRUE)
+
+  plot_result <- result_now %>%
+    mutate(
+      P.adj = as.numeric(P.adj),
+      LDA = as.numeric(LDA)
+    ) %>%
+    filter(
+      P.adj < lda_plot_p_cutoff,
+      LDA >= lda_plot_threshold
+    )
+
+  for (plot_data in list(plot_result)[nrow(plot_result) > 0L]) {
+    fit_plot <- fit$clone(deep = TRUE)
+    fit_plot$res_diff <- plot_data
+
+    lda_bar <- fit_plot$plot_diff_bar(
+      color_values = unname(group_colors),
+      color_group_map = FALSE,
+      threshold = lda_plot_threshold,
+      select_group = NULL,
+      keep_full_name = FALSE,
+      keep_prefix = TRUE,
+      group_order = c("0", target_group),
+      axis_text_y = 9,
+      coordinate_flip = TRUE,
+      add_sig = FALSE,
+      add_group = TRUE,
+      group_pos = 0,
+      heatmap_cell = "P.adj",
+      heatmap_sig = "Significance",
+      heatmap_x = "Factors",
+      heatmap_y = "Taxa",
+      heatmap_lab_fill = "Adjusted P value"
+    ) +
+      ggplot2::labs(
+        title = paste0(
+          "LEfSe: Group ", target_group,
+          " vs Group 0"
+        )
+      ) +
+      ggplot2::theme(
+        plot.title = ggplot2::element_text(
+          face = "bold",
+          hjust = 0.5,
+          size = 14
+        )
+      )
+
+    lda_bar <- lda_bar +
+      ggplot2::scale_fill_manual(values = group_colors, drop = TRUE) +
+      ggplot2::scale_color_manual(values = group_colors, drop = TRUE)
+
+    lda_plot_height <- max(
+      6,
+      min(20, 0.28 * nrow(plot_result) + 2.5)
+    )
+
+    ggplot2::ggsave(
+      filename = file.path(
+        comparison_dir,
+        paste0("LDA_bar_", target_group, "_vs_0.png")
+      ),
+      plot = lda_bar,
+      width = 8,
+      height = lda_plot_height,
+      dpi = 600,
+      bg = "white",
+      limitsize = FALSE
+    )
+
+    ggplot2::ggsave(
+      filename = file.path(
+        comparison_dir,
+        paste0("LDA_bar_", target_group, "_vs_0.pdf")
+      ),
+      plot = lda_bar,
+      width = 8,
+      height = lda_plot_height,
+      device = grDevices::cairo_pdf,
+      bg = "white",
+      limitsize = FALSE
+    )
+  }
+
+  openxlsx::write.xlsx(
+    select(result_now, Taxa, Group, LDA, P.adj, Comparison, Status),
+    file.path(
+      comparison_dir,
+      paste0("LEfSe_all_taxa_", target_group, "_vs_0.xlsx")
+    ),
+    rowNames = FALSE,
+    overwrite = TRUE
+  )
+
+  cat(
+    "Group ", target_group, " vs Group 0 completed: ",
+    nrow(result_now), " taxa returned.\n",
+    sep = ""
+  )
+
+  return(result_now)
+}
+
+comparison_1_dir <- file.path(output_dir, "1_vs_0")
+comparison_2_dir <- file.path(output_dir, "2_vs_0")
+comparison_3_dir <- file.path(output_dir, "3_vs_0")
+comparison_4_dir <- file.path(output_dir, "4_vs_0")
+
+result_1 <- run_lefse_all_taxa(
+  data_1,
+  "1",
+  comparison_1_dir
+)
+
+result_2 <- run_lefse_all_taxa(
+  data_2,
+  "2",
+  comparison_2_dir
+)
+
+result_3 <- run_lefse_all_taxa(
+  data_3,
+  "3",
+  comparison_3_dir
+)
+
+result_4 <- run_lefse_all_taxa(
+  data_4,
+  "4",
+  comparison_4_dir
+)
+
+result_1_merge <- result_1 %>%
+  transmute(
+    Taxa,
+    Group_1_vs_0 = Group,
+    LDA_1_vs_0 = LDA,
+    P_adj_1_vs_0 = P.adj,
+    Status_1_vs_0 = Status
+  )
+
+result_2_merge <- result_2 %>%
+  transmute(
+    Taxa,
+    Group_2_vs_0 = Group,
+    LDA_2_vs_0 = LDA,
+    P_adj_2_vs_0 = P.adj,
+    Status_2_vs_0 = Status
+  )
+
+result_3_merge <- result_3 %>%
+  transmute(
+    Taxa,
+    Group_3_vs_0 = Group,
+    LDA_3_vs_0 = LDA,
+    P_adj_3_vs_0 = P.adj,
+    Status_3_vs_0 = Status
+  )
+
+result_4_merge <- result_4 %>%
+  transmute(
+    Taxa,
+    Group_4_vs_0 = Group,
+    LDA_4_vs_0 = LDA,
+    P_adj_4_vs_0 = P.adj,
+    Status_4_vs_0 = Status
+  )
+
+LEfSe_4groups_all_taxa <- result_1_merge %>%
+  full_join(result_2_merge, by = "Taxa") %>%
+  full_join(result_3_merge, by = "Taxa") %>%
+  full_join(result_4_merge, by = "Taxa") %>%
+  mutate(
+    Min_P_adj = pmin(
+      P_adj_1_vs_0,
+      P_adj_2_vs_0,
+      P_adj_3_vs_0,
+      P_adj_4_vs_0,
+      na.rm = TRUE
+    )
+  ) %>%
+  arrange(Min_P_adj)
+
+LEfSe_4groups_long <- bind_rows(
+  result_1 %>%
+    transmute(
+      Taxa,
+      Comparison = "1_vs_0",
+      Enriched_group = Group,
+      LDA,
+      P.adj,
+      Status
+    ),
+  result_2 %>%
+    transmute(
+      Taxa,
+      Comparison = "2_vs_0",
+      Enriched_group = Group,
+      LDA,
+      P.adj,
+      Status
+    ),
+  result_3 %>%
+    transmute(
+      Taxa,
+      Comparison = "3_vs_0",
+      Enriched_group = Group,
+      LDA,
+      P.adj,
+      Status
+    ),
+  result_4 %>%
+    transmute(
+      Taxa,
+      Comparison = "4_vs_0",
+      Enriched_group = Group,
+      LDA,
+      P.adj,
+      Status
+    )
+)
+
+missing_summary <- data.frame(
+  Variable = names(LEfSe_4groups_all_taxa),
+  Missing_number = colSums(is.na(LEfSe_4groups_all_taxa)),
+  row.names = NULL
+)
+
+print(missing_summary)
+
+not_returned_in_all_comparisons <- LEfSe_4groups_all_taxa %>%
+  filter(
+    is.na(LDA_1_vs_0) |
+      is.na(LDA_2_vs_0) |
+      is.na(LDA_3_vs_0) |
+      is.na(LDA_4_vs_0)
+  )
+
+openxlsx::write.xlsx(
+  list(
+    Combined_wide = LEfSe_4groups_all_taxa,
+    Combined_long = LEfSe_4groups_long,
+    Group_1_vs_0 = result_1,
+    Group_2_vs_0 = result_2,
+    Group_3_vs_0 = result_3,
+    Group_4_vs_0 = result_4,
+    Missing_summary = missing_summary,
+    Not_returned = not_returned_in_all_comparisons
+  ),
+  file.path(
+    output_dir,
+    "LEfSe_4groups_all_taxa_LDA_P.xlsx"
+  ),
+  rowNames = FALSE,
+  overwrite = TRUE
+)
+
+write.csv(
+  LEfSe_4groups_long,
+  file.path(
+    output_dir,
+    "LEfSe_4groups_all_taxa_long.csv"
+  ),
+  row.names = FALSE
+)
+
+message(
+  "All analyses are complete. Final result: ",
+  file.path(
+    output_dir,
+    "LEfSe_4groups_all_taxa_LDA_P.xlsx"
+  )
+)
+
+alpha_beta_dir <- file.path(
+  output_dir,
+  "Alpha_Beta_5groups"
+)
+
+dir.create(
+  alpha_beta_dir,
+  recursive = TRUE,
+  showWarnings = FALSE
+)
+
+safe_write_csv <- function(data, file_name) {
+  target_file <- file.path(alpha_beta_dir, file_name)
+
+  tryCatch(
+    {
+      write.csv(
+        data,
+        target_file,
+        row.names = FALSE
+      )
+      target_file
+    },
+    error = function(e) {
+      alternative_file <- file.path(
+        alpha_beta_dir,
+        paste0(
+          tools::file_path_sans_ext(file_name),
+          "_",
+          format(Sys.time(), "%Y%m%d_%H%M%S"),
+          ".csv"
+        )
+      )
+
+      write.csv(
+        data,
+        alternative_file,
+        row.names = FALSE
+      )
+
+      warning(
+        "The original output file may be open. Saved as: ",
+        alternative_file
+      )
+
+      alternative_file
+    }
+  )
+}
+
+safe_ggsave <- function(file_name, plot_object, width, height, dpi = 600) {
+  target_file <- file.path(alpha_beta_dir, file_name)
+
+  tryCatch(
+    {
+      ggplot2::ggsave(
+        filename = target_file,
+        plot = plot_object,
+        width = width,
+        height = height,
+        dpi = dpi,
+        bg = "white",
+        limitsize = FALSE
+      )
+      target_file
+    },
+    error = function(e) {
+      extension <- tools::file_ext(file_name)
+      file_stem <- tools::file_path_sans_ext(file_name)
+
+      alternative_file <- file.path(
+        alpha_beta_dir,
+        paste0(
+          file_stem,
+          "_",
+          format(Sys.time(), "%Y%m%d_%H%M%S"),
+          ".",
+          extension
+        )
+      )
+
+      ggplot2::ggsave(
+        filename = alternative_file,
+        plot = plot_object,
+        width = width,
+        height = height,
+        dpi = dpi,
+        bg = "white",
+        limitsize = FALSE
+      )
+
+      warning(
+        "The original figure may be open. Saved as: ",
+        alternative_file
+      )
+
+      alternative_file
+    }
+  )
+}
+
+time_labels <- c(
+  "0" = "Baseline",
+  "1" = "Week 1",
+  "2" = "Week 2",
+  "3" = "Week 4",
+  "4" = "Week 8"
+)
+
+time_colors <- c(
+  "Baseline" = "#3C5488FF",
+  "Week 1" = "#4DBBD5FF",
+  "Week 2" = "#00A087FF",
+  "Week 4" = "#F39B7FFF",
+  "Week 8" = "#E64B35FF"
+)
+
+species_count_matrix <- t(
+  as.matrix(
+    otu_table_master[
+      ,
+      metadata$gutID,
+      drop = FALSE
+    ]
+  )
+)
+
+storage.mode(species_count_matrix) <- "numeric"
+
+species_count_matrix[
+  !is.finite(species_count_matrix)
+] <- 0
+
+species_count_matrix <- round(species_count_matrix)
+
+species_names <- as.character(
+  tax_table_master[
+    colnames(species_count_matrix),
+    "species"
+  ]
+)
+
+species_names[
+  is.na(species_names) | species_names == ""
+] <- colnames(species_count_matrix)[
+  is.na(species_names) | species_names == ""
+]
+
+colnames(species_count_matrix) <- make.unique(species_names)
+
+sample_information <- metadata %>%
+  dplyr::transmute(
+    sample_id = gutID,
+    SubjectID = sub("_[0-9]+$", "", gutID),
+    group_code = factor(
+      group,
+      levels = c("0", "1", "2", "3", "4")
+    ),
+    Time = factor(
+      time_labels[as.character(group)],
+      levels = unname(time_labels)
+    )
+  )
+
+sample_information <- sample_information[
+  match(rownames(species_count_matrix), sample_information$sample_id),
+  ,
+  drop = FALSE
+]
+
+nonzero_samples <- rowSums(species_count_matrix) > 0
+
+species_count_matrix <- species_count_matrix[
+  nonzero_samples,
+  ,
+  drop = FALSE
+]
+
+sample_information <- sample_information[
+  nonzero_samples,
+  ,
+  drop = FALSE
+]
+
+cat("\nDiversity-analysis sample numbers:\n")
+print(table(sample_information$group_code))
+
+cat("\n=== Calculating alpha diversity ===\n")
+
+calculate_alpha_diversity <- function(count_matrix) {
+  data.frame(
+    `Shannon Diversity Index` = vegan::diversity(
+      count_matrix,
+      index = "shannon"
+    ),
+    `Simpson Diversity Index` = vegan::diversity(
+      count_matrix,
+      index = "simpson"
+    ),
+    `Species Richness` = rowSums(count_matrix > 0),
+    `Chao1 Index` = apply(
+      count_matrix,
+      1,
+      function(x) {
+        suppressWarnings(
+          as.numeric(vegan::estimateR(x)[2])
+        )
+      }
+    ),
+    check.names = FALSE
+  )
+}
+
+alpha_result <- calculate_alpha_diversity(species_count_matrix)
+
+alpha_result$sample_id <- rownames(species_count_matrix)
+
+alpha_result <- alpha_result %>%
+  dplyr::left_join(
+    sample_information,
+    by = "sample_id"
+  )
+
+safe_write_csv(
+  alpha_result,
+  "Alpha_diversity_all_samples.csv"
+)
+
+diversity_indices <- c(
+  "Shannon Diversity Index",
+  "Simpson Diversity Index",
+  "Species Richness",
+  "Chao1 Index"
+)
+
+alpha_overall_results <- lapply(
+  diversity_indices,
+  function(index_name) {
+    test_data <- alpha_result %>%
+      dplyr::filter(!is.na(.data[[index_name]]))
+
+    test_result <- stats::kruskal.test(
+      test_data[[index_name]],
+      test_data$Time
+    )
+
+    data.frame(
+      Index = index_name,
+      Test = "Kruskal-Wallis",
+      N = nrow(test_data),
+      Statistic = as.numeric(test_result$statistic),
+      P_value = test_result$p.value,
+      stringsAsFactors = FALSE
+    )
+  }
+) %>%
+  dplyr::bind_rows()
+
+run_alpha_paired_test <- function(index_name, target_group) {
+  target_group <- as.character(target_group)
+
+  paired_data <- alpha_result %>%
+    dplyr::filter(
+      as.character(group_code) %in% c("0", target_group)
+    ) %>%
+    dplyr::select(
+      SubjectID,
+      group_code,
+      dplyr::all_of(index_name)
+    ) %>%
+    tidyr::pivot_wider(
+      names_from = group_code,
+      values_from = dplyr::all_of(index_name)
+    ) %>%
+    dplyr::filter(
+      !is.na(.data[["0"]]),
+      !is.na(.data[[target_group]])
+    )
+
+  for (unused in seq_len(as.integer(nrow(paired_data) < 3L))) {
+    return(
+      data.frame(
+        Index = index_name,
+        Comparison = paste0(target_group, "_vs_0"),
+        N_pairs = nrow(paired_data),
+        Median_change = NA_real_,
+        Statistic = NA_real_,
+        P_value = NA_real_,
+        stringsAsFactors = FALSE
+      )
+    )
+  }
+
+  test_result <- suppressWarnings(
+    stats::wilcox.test(
+      paired_data[[target_group]],
+      paired_data[["0"]],
+      paired = TRUE,
+      exact = FALSE
+    )
+  )
+
+  data.frame(
+    Index = index_name,
+    Comparison = paste0(target_group, "_vs_0"),
+    N_pairs = nrow(paired_data),
+    Median_change = median(
+      paired_data[[target_group]] - paired_data[["0"]],
+      na.rm = TRUE
+    ),
+    Statistic = as.numeric(test_result$statistic),
+    P_value = test_result$p.value,
+    stringsAsFactors = FALSE
+  )
+}
+
+alpha_paired_results <- lapply(
+  diversity_indices,
+  function(index_name) {
+    lapply(
+      c("1", "2", "3", "4"),
+      function(target_group) {
+        run_alpha_paired_test(index_name, target_group)
+      }
+    ) %>%
+      dplyr::bind_rows()
+  }
+) %>%
+  dplyr::bind_rows() %>%
+  dplyr::group_by(Index) %>%
+  dplyr::mutate(
+    FDR = stats::p.adjust(P_value, method = "BH")
+  ) %>%
+  dplyr::ungroup()
+
+format_p_label <- function(p_value) {
+  dplyr::case_when(
+    is.na(p_value) ~ "italic(p) == NA",
+    p_value < 0.001 ~ "italic(p) < 0.001",
+    TRUE ~ paste0("italic(p) == ", formatC(p_value, format = "f", digits = 3))
+  )
+}
+
+create_alpha_plot <- function(index_name, plot_tag) {
+  plot_data <- alpha_result %>%
+    dplyr::filter(!is.na(.data[[index_name]]))
+
+  overall_p <- alpha_overall_results %>%
+    dplyr::filter(Index == index_name) %>%
+    dplyr::pull(P_value)
+
+  title_expression <- parse(text = paste0('"Kruskal-Wallis: " * (',
+                                         format_p_label(overall_p), ')'))
+
+  significant_tests <- alpha_paired_results %>%
+    dplyr::filter(
+      Index == index_name,
+      P_value < 0.05
+    )
+
+  comparison_list <- lapply(
+    significant_tests$Comparison,
+    function(comparison_name) {
+      target_group <- sub("_vs_0$", "", comparison_name)
+      c("Baseline", unname(time_labels[target_group]))
+    }
+  )
+
+  annotation_text <- vapply(
+    significant_tests$P_value,
+    format_p_label,
+    character(1)
+  )
+
+  alpha_plot <- ggplot2::ggplot(
+    plot_data,
+    ggplot2::aes(
+      x = Time,
+      y = .data[[index_name]],
+      fill = Time
+    )
+  ) +
+    ggplot2::geom_violin(
+      alpha = 0.60,
+      width = 0.72,
+      trim = TRUE
+    ) +
+    ggplot2::geom_boxplot(
+      width = 0.13,
+      alpha = 0.88,
+      outlier.shape = NA,
+      color = "black",
+      fill = "white",
+      linewidth = 0.55
+    ) +
+    ggplot2::scale_fill_manual(values = time_colors) +
+    ggplot2::labs(
+      x = NULL,
+      y = index_name,
+      title = title_expression,
+      tag = plot_tag
+    ) +
+    ggplot2::theme_bw(base_size = 11) +
+    ggplot2::theme(
+      axis.title.y = ggplot2::element_text(
+        face = "bold",
+        size = 14
+      ),
+      axis.text.x = ggplot2::element_text(
+        size = 11,
+        face = "bold",
+        color = "black",
+        angle = 15,
+        hjust = 1
+      ),
+      axis.text.y = ggplot2::element_text(
+        size = 11,
+        color = "black"
+      ),
+      legend.position = "none",
+      panel.grid.major = ggplot2::element_line(color = "grey92"),
+      panel.grid.minor = ggplot2::element_blank(),
+      plot.title = ggplot2::element_text(
+        size = 13,
+        face = "bold",
+        hjust = 0.5
+      ),
+      panel.border = ggplot2::element_rect(
+        color = "black",
+        fill = NA,
+        linewidth = 0.8
+      )
+    )
+
+  for (comparisons in list(comparison_list)[length(comparison_list) > 0L]) {
+    alpha_plot <- alpha_plot +
+      ggsignif::geom_signif(
+        comparisons = comparisons,
+        annotations = annotation_text,
+        map_signif_level = FALSE,
+        step_increase = 0.10,
+        textsize = 3.4,
+        tip_length = 0.01,
+        vjust = -0.1,
+        color = "black",
+        parse = TRUE
+      )
+  }
+
+  alpha_plot
+}
+
+alpha_plots <- lapply(
+  seq_along(diversity_indices),
+  function(index_number) {
+    index_name <- diversity_indices[index_number]
+    current_plot <- create_alpha_plot(
+      index_name,
+      LETTERS[index_number]
+    )
+
+    safe_name <- tolower(
+      gsub("[^A-Za-z0-9]+", "_", index_name)
+    )
+
+    safe_ggsave(
+      paste0("Alpha_", safe_name, ".png"),
+      current_plot,
+      width = 6.2,
+      height = 5.2
+    )
+
+    safe_ggsave(
+      paste0("Alpha_", safe_name, ".pdf"),
+      current_plot,
+      width = 6.2,
+      height = 5.2
+    )
+
+    current_plot
+  }
+)
+
+combined_alpha <- patchwork::wrap_plots(
+  alpha_plots,
+  ncol = 2
+) +
+  patchwork::plot_annotation(
+    title = "Alpha diversity across five time points"
+  )
+
+safe_ggsave(
+  "Alpha_diversity_combined.png",
+  combined_alpha,
+  width = 11,
+  height = 9
+)
+
+safe_ggsave(
+  "Alpha_diversity_combined.pdf",
+  combined_alpha,
+  width = 11,
+  height = 9
+)
+
+cat("\n=== Calculating beta diversity ===\n")
+
+species_relative <- sweep(
+  species_count_matrix,
+  1,
+  rowSums(species_count_matrix),
+  FUN = "/"
+)
+
+longitudinal_subjects <- sample_information %>%
+  dplyr::distinct(SubjectID, group_code) %>%
+  dplyr::count(SubjectID, name = "N_timepoints") %>%
+  dplyr::filter(N_timepoints >= 2) %>%
+  dplyr::pull(SubjectID)
+
+longitudinal_index <-
+  sample_information$SubjectID %in% longitudinal_subjects
+
+beta_matrix <- species_relative[
+  longitudinal_index,
+  ,
+  drop = FALSE
+]
+
+beta_information <- sample_information[
+  longitudinal_index,
+  ,
+  drop = FALSE
+]
+
+rownames(beta_information) <- beta_information$sample_id
+
+bray_distance <- vegan::vegdist(
+  beta_matrix,
+  method = "bray"
+)
+
+set.seed(2026)
+
+overall_permanova <- vegan::adonis2(
+  bray_distance ~ group_code,
+  data = beta_information,
+  permutations = 999,
+  strata = beta_information$SubjectID
+)
+
+overall_permanova_table <- as.data.frame(overall_permanova)
+overall_permanova_table$Term <- rownames(overall_permanova_table)
+rownames(overall_permanova_table) <- NULL
+
+run_pairwise_permanova <- function(target_group) {
+  target_group <- as.character(target_group)
+
+  pair_information <- beta_information %>%
+    dplyr::filter(
+      as.character(group_code) %in% c("0", target_group)
+    )
+
+  complete_subjects <- pair_information %>%
+    dplyr::distinct(SubjectID, group_code) %>%
+    dplyr::count(SubjectID, name = "N_groups") %>%
+    dplyr::filter(N_groups == 2) %>%
+    dplyr::pull(SubjectID)
+
+  pair_information <- pair_information %>%
+    dplyr::filter(SubjectID %in% complete_subjects) %>%
+    dplyr::arrange(SubjectID, group_code)
+
+  for (unused in seq_len(as.integer(length(complete_subjects) < 2L))) {
+    return(
+      data.frame(
+        Comparison = paste0(target_group, "_vs_0"),
+        N_subjects = length(complete_subjects),
+        R2 = NA_real_,
+        F_value = NA_real_,
+        P_value = NA_real_
+      )
+    )
+  }
+
+  pair_matrix <- beta_matrix[
+    pair_information$sample_id,
+    ,
+    drop = FALSE
+  ]
+
+  pair_distance <- vegan::vegdist(
+    pair_matrix,
+    method = "bray"
+  )
+
+  set.seed(2026)
+
+  pair_fit <- vegan::adonis2(
+    pair_distance ~ group_code,
+    data = pair_information,
+    permutations = 999,
+    strata = pair_information$SubjectID
+  )
+
+  data.frame(
+    Comparison = paste0(target_group, "_vs_0"),
+    N_subjects = length(complete_subjects),
+    R2 = pair_fit$R2[1],
+    F_value = pair_fit$F[1],
+    P_value = pair_fit$`Pr(>F)`[1]
+  )
+}
+
+pairwise_permanova <- lapply(
+  c("1", "2", "3", "4"),
+  run_pairwise_permanova
+) %>%
+  dplyr::bind_rows() %>%
+  dplyr::mutate(
+    FDR = stats::p.adjust(P_value, method = "BH")
+  )
+
+dispersion_fit <- vegan::betadisper(
+  bray_distance,
+  beta_information$group_code
+)
+
+set.seed(2026)
+
+dispersion_test <- vegan::permutest(
+  dispersion_fit,
+  permutations = 999
+)
+
+dispersion_table <- as.data.frame(dispersion_test$tab)
+dispersion_table$Term <- rownames(dispersion_table)
+rownames(dispersion_table) <- NULL
+
+pcoa_fit <- stats::cmdscale(
+  bray_distance,
+  k = 2,
+  eig = TRUE,
+  add = TRUE
+)
+
+positive_eigenvalues <- pcoa_fit$eig[pcoa_fit$eig > 0]
+
+axis1_percent <- 100 * pcoa_fit$eig[1] /
+  sum(positive_eigenvalues)
+
+axis2_percent <- 100 * pcoa_fit$eig[2] /
+  sum(positive_eigenvalues)
+
+pcoa_data <- data.frame(
+  sample_id = rownames(pcoa_fit$points),
+  PCoA1 = pcoa_fit$points[, 1],
+  PCoA2 = pcoa_fit$points[, 2],
+  stringsAsFactors = FALSE
+) %>%
+  dplyr::left_join(
+    beta_information %>%
+      dplyr::select(
+        sample_id,
+        SubjectID,
+        group_code,
+        Time
+      ),
+    by = "sample_id"
+  )
+
+safe_write_csv(
+  pcoa_data,
+  "Beta_PCoA_coordinates.csv"
+)
+
+overall_p <- overall_permanova$`Pr(>F)`[1]
+overall_r2 <- overall_permanova$R2[1]
+
+format_plot_p <- function(p_value) {
+  dplyr::case_when(
+    is.na(p_value) ~ "NA",
+    p_value < 0.001 ~ "< 0.001",
+    TRUE ~ formatC(p_value, format = "f", digits = 3)
+  )
+}
+
+pairwise_annotation <- paste0(
+  "Week 1 vs Baseline: P = ",
+  format_plot_p(pairwise_permanova$P_value[1]),
+  "\nWeek 2 vs Baseline: P = ",
+  format_plot_p(pairwise_permanova$P_value[2]),
+  "\nWeek 4 vs Baseline: P = ",
+  format_plot_p(pairwise_permanova$P_value[3]),
+  "\nWeek 8 vs Baseline: P = ",
+  format_plot_p(pairwise_permanova$P_value[4])
+)
+
+overall_annotation <- paste0(
+  "PERMANOVA\nR2 = ",
+  formatC(overall_r2, format = "f", digits = 3),
+  "\nP = ",
+  format_plot_p(overall_p)
+)
+
+x_range <- range(pcoa_data$PCoA1, na.rm = TRUE)
+y_range <- range(pcoa_data$PCoA2, na.rm = TRUE)
+x_span <- diff(x_range)
+y_span <- diff(y_range)
+
+x_span <- x_span + as.numeric(x_span == 0)
+y_span <- y_span + as.numeric(y_span == 0)
+
+x_limits <- c(
+  x_range[1] - x_span * 0.55,
+  x_range[2] + x_span * 0.55
+)
+
+y_limits <- c(
+  y_range[1] - y_span * 0.55,
+  y_range[2] + y_span * 0.55
+)
+
+pcoa_main <- ggplot2::ggplot(
+  pcoa_data,
+  ggplot2::aes(
+    x = PCoA1,
+    y = PCoA2,
+    color = Time
+  )
+) +
+  ggplot2::stat_ellipse(
+    ggplot2::aes(fill = Time),
+    geom = "polygon",
+    alpha = 0.10,
+    linetype = "dashed",
+    level = 0.95,
+    show.legend = FALSE
+  ) +
+  ggplot2::geom_point(size = 3.3, alpha = 0.82) +
+  ggplot2::scale_color_manual(values = time_colors) +
+  ggplot2::scale_fill_manual(values = time_colors) +
+  ggplot2::scale_x_continuous(
+    limits = x_limits,
+    expand = c(0, 0)
+  ) +
+  ggplot2::scale_y_continuous(
+    limits = y_limits,
+    expand = c(0, 0)
+  ) +
+  ggplot2::labs(
+    x = paste0(
+      "PCoA1 (",
+      sprintf("%.1f", axis1_percent),
+      "%)"
+    ),
+    y = paste0(
+      "PCoA2 (",
+      sprintf("%.1f", axis2_percent),
+      "%)"
+    ),
+    color = "Time"
+  ) +
+  ggplot2::annotate(
+    "text",
+    x = x_limits[1] + x_span * 0.05,
+    y = y_limits[2] - y_span * 0.05,
+    label = overall_annotation,
+    hjust = 0,
+    vjust = 1,
+    size = 5.0,
+    fontface = "italic",
+    lineheight = 1.1
+  ) +
+  ggplot2::annotate(
+    "text",
+    x = x_limits[2] - x_span * 0.05,
+    y = y_limits[2] - y_span * 0.05,
+    label = pairwise_annotation,
+    hjust = 1,
+    vjust = 1,
+    size = 4.2,
+    fontface = "italic",
+    lineheight = 1.15
+  ) +
+  ggplot2::theme_bw(base_size = 15) +
+  ggplot2::theme(
+    legend.position = "left",
+    panel.grid = ggplot2::element_blank(),
+    panel.border = ggplot2::element_rect(
+      linewidth = 1.1,
+      color = "black"
+    ),
+    axis.title = ggplot2::element_text(
+      face = "bold",
+      size = 16
+    ),
+    axis.text = ggplot2::element_text(
+      color = "black",
+      size = 13
+    )
+  )
+
+pcoa_top <- ggplot2::ggplot(
+  pcoa_data,
+  ggplot2::aes(
+    x = PCoA1,
+    y = Time,
+    fill = Time,
+    color = Time
+  )
+) +
+  ggplot2::geom_boxplot(
+    width = 0.58,
+    alpha = 0.28,
+    linewidth = 0.70,
+    outlier.shape = 21,
+    outlier.size = 1.5
+  ) +
+  ggplot2::scale_fill_manual(values = time_colors) +
+  ggplot2::scale_color_manual(values = time_colors) +
+  ggplot2::scale_x_continuous(
+    limits = x_limits,
+    expand = c(0, 0)
+  ) +
+  ggplot2::theme_classic(base_size = 11) +
+  ggplot2::theme(
+    legend.position = "none",
+    axis.title = ggplot2::element_blank(),
+    axis.text = ggplot2::element_blank(),
+    axis.ticks = ggplot2::element_blank(),
+    axis.line = ggplot2::element_blank(),
+    plot.margin = ggplot2::margin(2, 2, 1, 0)
+  )
+
+pcoa_right <- ggplot2::ggplot(
+  pcoa_data,
+  ggplot2::aes(
+    x = Time,
+    y = PCoA2,
+    fill = Time,
+    color = Time
+  )
+) +
+  ggplot2::geom_boxplot(
+    width = 0.58,
+    alpha = 0.28,
+    linewidth = 0.70,
+    outlier.shape = 21,
+    outlier.size = 1.5
+  ) +
+  ggplot2::scale_fill_manual(values = time_colors) +
+  ggplot2::scale_color_manual(values = time_colors) +
+  ggplot2::scale_y_continuous(
+    limits = y_limits,
+    expand = c(0, 0)
+  ) +
+  ggplot2::theme_classic(base_size = 11) +
+  ggplot2::theme(
+    legend.position = "none",
+    axis.title = ggplot2::element_blank(),
+    axis.text = ggplot2::element_blank(),
+    axis.ticks = ggplot2::element_blank(),
+    axis.line = ggplot2::element_blank(),
+    plot.margin = ggplot2::margin(0, 2, 0, 1)
+  )
+
+pcoa_design <- "
+AAAA
+BBBBC
+BBBBC
+BBBBC
+BBBBC
+"
+
+pcoa_combined <-
+  pcoa_top +
+  pcoa_main +
+  pcoa_right +
+  patchwork::plot_layout(design = pcoa_design)
+
+safe_ggsave(
+  "Beta_PCoA_marginal.png",
+  pcoa_combined,
+  width = 14,
+  height = 11
+)
+
+safe_ggsave(
+  "Beta_PCoA_marginal.pdf",
+  pcoa_combined,
+  width = 14,
+  height = 11
+)
+
+calculate_driver_taxa <- function(target_group) {
+  target_group <- as.character(target_group)
+
+  pair_information <- beta_information %>%
+    dplyr::filter(
+      as.character(group_code) %in% c("0", target_group)
+    )
+
+  complete_subjects <- pair_information %>%
+    dplyr::distinct(SubjectID, group_code) %>%
+    dplyr::count(SubjectID, name = "N_groups") %>%
+    dplyr::filter(N_groups == 2) %>%
+    dplyr::pull(SubjectID)
+
+  baseline_information <- pair_information %>%
+    dplyr::filter(
+      SubjectID %in% complete_subjects,
+      as.character(group_code) == "0"
+    ) %>%
+    dplyr::arrange(SubjectID)
+
+  target_information <- pair_information %>%
+    dplyr::filter(
+      SubjectID %in% complete_subjects,
+      as.character(group_code) == target_group
+    ) %>%
+    dplyr::arrange(SubjectID)
+
+  for (unused in seq_len(as.integer(length(complete_subjects) < 2L))) {
+    return(data.frame())
+  }
+
+  baseline_matrix <- beta_matrix[
+    baseline_information$sample_id,
+    ,
+    drop = FALSE
+  ]
+
+  target_matrix <- beta_matrix[
+    target_information$sample_id,
+    ,
+    drop = FALSE
+  ]
+
+  signed_change <- target_matrix - baseline_matrix
+  mean_absolute_change <- colMeans(
+    abs(signed_change),
+    na.rm = TRUE
+  )
+
+  total_change <- sum(mean_absolute_change, na.rm = TRUE)
+
+  denominator <- c(Inf, total_change)[1L + as.integer(is.finite(total_change) && total_change > 0)]
+  contribution_percent <- mean_absolute_change / denominator * 100
+
+  data.frame(
+    Comparison = paste0(target_group, "_vs_0"),
+    N_pairs = length(complete_subjects),
+    Taxon = names(mean_absolute_change),
+    Mean_baseline_relative = colMeans(
+      baseline_matrix,
+      na.rm = TRUE
+    ),
+    Mean_target_relative = colMeans(
+      target_matrix,
+      na.rm = TRUE
+    ),
+    Mean_signed_change = colMeans(
+      signed_change,
+      na.rm = TRUE
+    ),
+    Mean_absolute_change = mean_absolute_change,
+    Contribution_percent = contribution_percent,
+    stringsAsFactors = FALSE
+  ) %>%
+    dplyr::arrange(dplyr::desc(Contribution_percent)) %>%
+    dplyr::mutate(Rank = dplyr::row_number())
+}
+
+driver_taxa_all <- lapply(
+  c("1", "2", "3", "4"),
+  calculate_driver_taxa
+) %>%
+  dplyr::bind_rows()
+
+driver_taxa_top30 <- driver_taxa_all %>%
+  dplyr::group_by(Comparison) %>%
+  dplyr::slice_head(n = 30) %>%
+  dplyr::ungroup()
+
+safe_write_csv(
+  driver_taxa_all,
+  "Beta_driver_taxa_all.csv"
+)
+
+openxlsx::write.xlsx(
+  list(
+    Sample_information = sample_information,
+    Alpha_values = alpha_result,
+    Alpha_overall_KW = alpha_overall_results,
+    Alpha_paired_Wilcoxon = alpha_paired_results,
+    Beta_overall_PERMANOVA = overall_permanova_table,
+    Beta_pairwise_PERMANOVA = pairwise_permanova,
+    Beta_PERMDISP = dispersion_table,
+    Beta_PCoA_coordinates = pcoa_data,
+    Beta_driver_top30 = driver_taxa_top30,
+    Beta_driver_all = driver_taxa_all
+  ),
+  file = file.path(
+    alpha_beta_dir,
+    "Alpha_Beta_5groups_all_results.xlsx"
+  ),
+  rowNames = FALSE,
+  overwrite = TRUE
+)
